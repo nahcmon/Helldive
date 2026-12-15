@@ -2,9 +2,9 @@ const $ = (id) => document.getElementById(id);
 let socket, ready = false, sharing = false, busy = false, current, frameURL;
 let markerTimer, approvalTimer, markerPoint;
 let audio, audioAt = 0, playback = new Set(), audioRemainder = new Uint8Array();
-let micStream, micNode, micOpening = 0, speaking = false, quiet = 0, duration = 0, lead = [];
+let micStream, micNode, micOpening = 0, speaking = false, quiet = 0, duration = 0, lead = [], onset = 0;
 let suppressMicUntil = 0;
-let mode = "idle", activeTab = "activity", ribbonTimer;
+let mode = "idle", activeTab = "activity", ribbonTimer, acting = false;
 const native = new URLSearchParams(location.search).has("dock");
 
 const form = $("form");
@@ -59,12 +59,12 @@ function ribbon(text, linger = 0) {
   $("ribbon-text").textContent = text;
   if (mode === "idle" || mode === "activity") setMode("activity");
   if (linger) ribbonTimer = setTimeout(() => {
-    if (!busy && !speaking && mode === "activity") setMode("idle");
+    if (!busy && !speaking && !acting && mode === "activity") setMode("idle");
   }, linger);
 }
 
 function engaged() {
-  $("orb").dataset.engaged = String(sharing || Boolean(micStream) || busy);
+  $("orb").dataset.engaged = String(sharing || Boolean(micStream) || busy || acting);
 }
 
 function send(event) {
@@ -181,6 +181,14 @@ function onEvent(event) {
       $("voice-indicator").hidden = !event.text;
       if (event.text && mode === "activity") ribbon(event.text);
       break;
+    case "early_action":
+      if (mode === "activity" || mode === "idle") ribbon(event.text);
+      break;
+    case "voice_interrupted":
+      stopPlayback();
+      clearAction();
+      if (mode === "activity" || mode === "idle") ribbon("Paused · Listening…");
+      break;
     case "voice_text":
       addMessage(event.text, "user");
       $("voice-indicator").textContent = hands.checked ? "Listening for speech" : "";
@@ -213,6 +221,8 @@ function onEvent(event) {
     case "review":
       $("auto").parentElement.title = `${event.decision} · ${event.ms.toFixed(3)} ms`;
       break;
+    case "action_started": acting = true; engaged(); break;
+    case "action_finished": acting = false; engaged(); break;
     case "scene":
       $("first").title += ` · ${event.count} earlier screen observation(s), newest ${event.age} ms ago`;
       break;
@@ -239,6 +249,7 @@ function onEvent(event) {
       if (current?.classList.contains("thinking")) current.remove();
       current = null;
       busy = false;
+      acting = false;
       setShare(event.sharing);
       if (event.all) {
         hands.checked = false;
@@ -260,7 +271,11 @@ function onEvent(event) {
 function connect() {
   socket = new WebSocket(`ws://${location.host}/session`);
   socket.binaryType = "arraybuffer";
-  socket.onopen = () => { $("send").disabled = !ready; syncPreview(); };
+  socket.onopen = () => {
+    $("send").disabled = !ready;
+    syncPreview();
+    send({ type: "live_actions", enabled: $("live-actions").checked });
+  };
   socket.onmessage = ({ data }) => {
     if (typeof data === "string") {
       onEvent(JSON.parse(data));
@@ -401,10 +416,10 @@ function sendPCM(pcm) {
 }
 
 function beginVoice() {
-  if (!send({ type: "voice_start", speak: speaker.checked })) return false;
+  if (!send({ type: "voice_start", speak: speaker.checked, language: $("speech-language").value })) return false;
   stopPlayback();
   speaking = true;
-  quiet = duration = 0;
+  quiet = duration = onset = 0;
   $("voice-indicator").textContent = "Listening…";
   $("voice-indicator").hidden = false;
   if (mode !== "details") setMode("activity");
@@ -425,10 +440,11 @@ function onMic({ data: { pcm, rms } }) {
   if (!micStream) return;
   if (hands.checked) {
     if (!speaking) {
-      if (performance.now() < suppressMicUntil) return;
       lead.push(pcm);
       if (lead.length > 3) lead.shift();
-      if (rms < .018 || !ready || !beginVoice()) return;
+      const playing = performance.now() < suppressMicUntil;
+      onset = rms >= (playing ? .035 : .018) ? onset + 1 : 0;
+      if (onset < (playing ? 2 : 1) || !ready || !beginVoice()) return;
       for (const chunk of lead) sendPCM(chunk);
       lead = [];
       return;
@@ -487,6 +503,7 @@ function closeMic(commit) {
   micNode?.disconnect();
   micNode = null;
   lead = [];
+  onset = 0;
   $("mic").setAttribute("aria-pressed", "false");
   $("mic").setAttribute("aria-label", "Start speaking");
   engaged();
@@ -520,6 +537,7 @@ $("panel-close").addEventListener("click", () => setMode("compose", true));
 $("activity-tab").addEventListener("click", () => showTab("activity"));
 $("controls-tab").addEventListener("click", () => showTab("controls"));
 $("refresh").addEventListener("click", loadSources);
+$("live-actions").addEventListener("change", (event) => send({ type: "live_actions", enabled: event.target.checked }));
 $("target").addEventListener("change", (event) => send({ type: "target", id: event.target.value }));
 $("auto").addEventListener("change", (event) => send({ type: "auto", enabled: event.target.checked }));
 $("reset").addEventListener("click", () => { stop(); send({ type: "reset" }); });
@@ -565,7 +583,7 @@ speaker.addEventListener("change", async () => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (busy || speaking) stop();
+    if (busy || speaking || acting || playback.size) stop();
     else setMode("idle");
   }
 });

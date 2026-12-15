@@ -198,11 +198,18 @@ def type_into(handle, text, cancelled):
         class_name = C.create_unicode_buffer(128)
         get_class_name(gui.focus, class_name, len(class_name))
         if class_name.value.lower().startswith(("richedit", "edit")):
-            literal = C.create_unicode_buffer(text)
-            result = C.c_size_t()
-            sent = send_message(gui.focus, 0x00C2, 1, C.cast(literal, C.c_void_p).value, 2, 280, C.byref(result))
-            if not sent:
-                raise ValueError("The selected text control did not respond.")
+            for start in range(0, len(text), 32):
+                current = ThreadInfo(size=C.sizeof(ThreadInfo))
+                if (cancelled() or get_foreground() != handle or
+                        not get_thread_info(thread_id, C.byref(current)) or current.focus != gui.focus):
+                    raise ValueError("Typing stopped when the session or focused control changed.")
+                literal = C.create_unicode_buffer(text[start:start + 32])
+                result = C.c_size_t()
+                sent = send_message(gui.focus, 0x00C2, 1, C.cast(literal, C.c_void_p).value, 2, 150, C.byref(result))
+                if not sent:
+                    raise ValueError("The selected text control did not respond.")
+                if start + 32 < len(text):
+                    sleep(.012)
             return
     # Let the target finish handling the focus change before the first key packet.
     sleep(.045)
@@ -224,6 +231,24 @@ def checked_target(target):
     if info["pid"] != target["pid"] or info["app"] != target["app"] or not is_visible(handle):
         raise ValueError("The selected Windows window changed. Pick it again.")
     return handle
+
+
+def window_center(monitor, target):
+    handle = checked_target(target)
+    if is_minimized(handle):
+        raise ValueError("The selected window is minimized.")
+    rect = W.RECT()
+    if not get_window_rect(handle, C.byref(rect)):
+        raise ValueError("The selected window has no screen rectangle.")
+    left, top, right, bottom = monitor.bounds
+    x1, y1 = max(left, rect.left), max(top, rect.top)
+    x2, y2 = min(right, rect.right), min(bottom, rect.bottom)
+    if x1 >= x2 or y1 >= y2:
+        raise ValueError("The selected window is outside the shared screen.")
+    return {
+        "x": round(1000 * ((x1 + x2 - 1) / 2 - left) / max(1, right - left - 1)),
+        "y": round(1000 * ((y1 + y2 - 1) / 2 - top) / max(1, bottom - top - 1)),
+    }
 
 
 def execute(name, args, monitor, frame, target, cancelled=lambda: False):

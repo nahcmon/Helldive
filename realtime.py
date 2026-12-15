@@ -3,23 +3,111 @@
 import asyncio
 from base64 import b64encode
 from io import BytesIO
+import re
 from time import perf_counter
 import wave
 
+from aiohttp import ClientError
+
+PACKET_BYTES = 2560  # 80 ms of PCM16 at 16 kHz
+OPEN = re.compile(
+    r"^\s*(?:hey helldive[,.]?\s+)?(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"(?:open(?: up)?|launch|start)\s+(?:the\s+)?"
+    r"(?P<app>notepad|calculator|paint)\b(?=\s*(?:\.(?=\s|$)|[,!?;—-]|$|(?:and|then|so|to|for me)\b))", re.I
+)
+SCROLL = re.compile(
+    r"^\s*(?:please\s+)?scroll\s+(?P<direction>up|down)\b"
+    r"(?=\s*(?:[.,!?;—-]|$|(?:and|then|so|to|a little)\b))", re.I
+)
+MARK = re.compile(r"^\s*(?:please\s+)?(?:point (?:at|to)|highlight|show me where(?: to click)?)\s+\w", re.I)
+CLICK = re.compile(r"^\s*(?:please\s+)?(?:click|tap|press)\s+(?:on\s+)?\w", re.I)
+GERMAN_OPEN = re.compile(
+    r"^\s*(?:bitte\s+)?(?:öffne|starte)\s+(?:(?:den|das|die)\s+)?"
+    r"(?P<app>texteditor|editor|notepad|taschenrechner|rechner|paint)\b"
+    r"(?=\s*(?:\.(?=\s|$)|[,!?;—-]|$|(?:und|dann|damit)\b))", re.I
+)
+GERMAN_SCROLL = re.compile(r"^\s*(?:bitte\s+)?scroll(?:e)?\s+nach\s+(?P<direction>oben|unten)\b", re.I)
+CORRECTION = re.compile(
+    r"(?:^|[.,;!?…—]|\b(?:and then|then|but)\b)\s*(?:no[,.]?\s+)?"
+    r"(?P<cue>stop helldive|stopp helldive|cancel(?: that)?|never mind|hold on|actually|wait\b(?!\s+for)|"
+    r"stop (?:now|that)|stop(?=\s*[.!?,;]|$)|no\s*,|stopp|warte\b(?!\s+auf)|abbrechen|doch nicht|nein\s*,)"
+    r"(?=\W|$)", re.I
+)
+
+
+def voice_action(text):
+    if match := OPEN.match(text):
+        return "open_app", match["app"].lower(), match.end()
+    if match := SCROLL.match(text):
+        return "scroll", match["direction"].lower(), match.end()
+    if match := GERMAN_OPEN.match(text):
+        app = match["app"].lower()
+        if app in {"taschenrechner", "rechner"}:
+            app = "calculator"
+        elif app in {"editor", "texteditor"}:
+            app = "notepad"
+        return "open_app", app, match.end()
+    if match := GERMAN_SCROLL.match(text):
+        return "scroll", "up" if match["direction"].lower() == "oben" else "down", match.end()
+    return None
+
+
+def voice_correction(text):
+    matches = list(CORRECTION.finditer(text))
+    if matches:
+        match = matches[-1]
+        cue = match["cue"].lower().strip(" ,")
+        rest = text[match.end():]
+        if cue.startswith(("cancel", "stop", "abbrechen")) and not re.match(r"\s*[,.;—]|\s*(?:and then|then|dann)\b", rest, re.I):
+            rest = ""
+        rest = rest.lstrip(" ,.!—-")
+        rest = re.sub(r"^instead[,: ]+", "", rest, flags=re.I)
+        return cue, rest
+    return None
+
+
+def wav_bytes(pcm):
+    sample = BytesIO()
+    with wave.open(sample, "wb") as file:
+        file.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        file.writeframes(pcm)
+    return sample.getvalue()
+
 
 class VoiceTurn:
-    def __init__(self, engine, on_partial):
+    def __init__(self, engine, on_partial, on_preview, language="en"):
         self.engine = engine
+        self.language = language
         self.on_partial = on_partial
         self.queue = asyncio.Queue(maxsize=64)
         self.pcm = bytearray()
         self.finished_at = None
+        self.started_at = perf_counter()
+        self.changed = asyncio.Event()
+        self.preview = ""
+        self.preview_tail = False
+        self.clause_pause = False
+        self.quiet_packets = 0
+        self.last_loud = 0
+        self.voiced_packets = 0
+        self.early = ()
+        self.early_text = ""
+        self.corrected = False
+        self.preview_task = asyncio.create_task(self._preview(on_preview))
         self.task = asyncio.create_task(self._run())
 
     def feed(self, chunk):
-        if self.finished_at is not None or len(chunk) != 2560 or len(self.pcm) >= 576_000:
+        if self.finished_at is not None or len(chunk) != PACKET_BYTES or len(self.pcm) >= 576_000:
             return
         self.pcm.extend(chunk)
+        samples = memoryview(chunk).cast("h")
+        if sum(sample * sample for sample in samples) > len(samples) * 280 ** 2:
+            self.quiet_packets = 0
+            self.last_loud = len(self.pcm) // PACKET_BYTES
+            self.voiced_packets += 1
+        else:
+            self.quiet_packets += 1
+        self.changed.set()
         if not self.task.done():
             try:
                 self.queue.put_nowait(chunk)
@@ -28,6 +116,7 @@ class VoiceTurn:
 
     def end(self):
         self.finished_at = perf_counter()
+        self.changed.set()
         if not self.task.done():
             try:
                 self.queue.put_nowait(None)
@@ -35,21 +124,52 @@ class VoiceTurn:
                 self.task.cancel()
 
     def fallback_wav(self):
-        sample = BytesIO()
-        with wave.open(sample, "wb") as file:
-            file.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-            file.writeframes(self.pcm)
-        return b64encode(sample.getvalue()).decode("ascii")
+        return b64encode(wav_bytes(self.pcm)).decode("ascii")
+
+    async def close(self):
+        self.task.cancel()
+        await self.stop_preview()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+    async def stop_preview(self):
+        self.preview_task.cancel()
+        await asyncio.gather(self.preview_task, return_exceptions=True)
+
+    async def _preview(self, on_preview):
+        last_packet = 0
+        last_loud = 0
+        while self.finished_at is None:
+            await self.changed.wait()
+            self.changed.clear()
+            count = len(self.pcm) // PACKET_BYTES
+            pause = self.quiet_packets >= 2 and count - last_packet >= 4
+            interval = 4 if self.early else 6
+            if self.voiced_packets < 4 or count < 8 or self.last_loud == last_loud:
+                continue
+            if not pause and count - last_packet < interval:
+                continue
+            last_packet, last_loud = count, self.last_loud
+            self.clause_pause = pause
+            # Keep the whole opening clause and a bounded rolling view of later speech.
+            self.preview_tail = count > 62
+            window = self.pcm[-52 * PACKET_BYTES:] if self.preview_tail else self.pcm
+            try:
+                text = await self.engine.preview_transcript(wav_bytes(window), self.language)
+            except (ClientError, TimeoutError, RuntimeError, ValueError, KeyError):
+                continue
+            if self.finished_at is None and text and text != self.preview:
+                self.preview = text
+                await on_preview(self, text)
 
     async def _run(self):
         async with await self.engine.realtime() as socket:
             hello = await socket.receive_json(timeout=8)
             if hello["type"] != "session.created":
                 raise RuntimeError("The engine did not open a streaming audio session.")
-            await socket.send_json({
-                "type": "session.update",
-                "session": {"type": "transcription", "max_output_tokens": 112},
-            })
+            session = {"type": "transcription", "max_output_tokens": 112}
+            if self.language:
+                session["audio"] = {"input": {"transcription": {"language": self.language}}}
+            await socket.send_json({"type": "session.update", "session": session})
             update = await socket.receive_json(timeout=8)
             if update["type"] != "session.updated":
                 raise RuntimeError("The engine did not accept streaming transcription.")

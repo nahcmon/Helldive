@@ -7,8 +7,8 @@ A local, low-latency Windows copilot that sees your screen, hears your voice on 
 1. Double-click [start.bat](start.bat). Helldive places an ember at the top center of the desktop. The mark is opaque, with a transparent surround.
 2. Click the ember or press **Ctrl+Shift+Space** to open the command bar. The screen icon shares the selected monitor. **… → Settings** lets you select a monitor or a window to control.
 3. Review a proposed action and choose **Apply**. **Auto in window** opts into lower-risk actions in Notepad, Calculator, or Paint.
-4. The mic, hands-free listening, and spoken replies start off. The mic button starts and finishes a spoken turn. **Hands-free** and **Speak replies** are in Settings. Say “apply action,” “dismiss action,” or “stop Helldive” when hands-free listening is enabled.
-5. Press **Esc** inside Helldive to interrupt, or **Ctrl+Alt+Space** anywhere to stop the session and release screen and microphone capture. Run [stop.bat](stop.bat) to shut down Helldive and its GPU worker.
+4. The mic, hands-free listening, and spoken replies start off. The mic button starts and finishes a spoken turn. **Hands-free**, **Speak replies**, and the speech language are in Settings. With **Act while I speak** enabled, try “Open Calculator, and then tell me when it's ready.”
+5. To interrupt, say “wait” or start speaking again while Helldive works in hands-free mode. You can also use **Stop**, press **Esc** inside Helldive, or press **Ctrl+Alt+Space** anywhere to stop the session and release screen and microphone capture. Run [stop.bat](stop.bat) to shut down Helldive and its GPU worker.
 
 Try **Describe my screen**, **Open Notepad**, or **Go to a click speed test website and test how fast you can click.** When approved, the last request runs a five-second round in an isolated Chromium session, makes one model decision per click, and reads the site's final count. This test needs internet access. [Click Speed Test](https://click-speed-test.com/)
 
@@ -25,11 +25,12 @@ The app and worker listen on loopback. Frames, microphone audio, and conversatio
 ## How it overlaps work
 
 - The Windows capture lane keeps the latest desktop frame available and updates the preview about five times a second.
-- The browser sends 16 kHz microphone PCM in 80 ms chunks. llama.cpp prefills audio as it arrives. While the utterance is open, a second inference slot analyzes changing screen snapshots and keeps up to two recent observations in memory.
-- At the end of the utterance, Helldive uses the transcript, the latest screen frame, and any recent observations to propose the next action. After an action succeeds, it can read the changed desktop and plan another step. A new request interrupts an active plan.
+- The browser sends 16 kHz microphone PCM in 80 ms chunks. llama.cpp prefills the whole utterance as it arrives. Separate slots let the same LFM3-Omni checkpoint transcribe short previews and analyze changing screen snapshots while you talk.
+- Clear voice requests can open Calculator, Notepad, or Paint, scroll the selected window, or point out a visible control before you finish the sentence. Early clicks use the same selected-window and **Auto in window** checks as typed requests. The final transcript preserves full dictation and can continue a task without repeating a step already taken.
+- A new spoken turn interrupts current work as soon as the microphone detects speech. Within one utterance, a recognized correction such as “wait” or “cancel that” stops pending input and keeps the mic open for the replacement instruction. Input already delivered to Windows stays applied.
 - Automatic review uses a small CPU-only naïve Bayes classifier trained from bundled examples. Deterministic checks independently enforce target window identity, supported actions, expiry, and freshness at the click location.
 
-LFM3-Omni generates a response after the audio turn ends. The overlap comes from the streaming audio encoder, periodic visual inference, and cancellable action planning. It uses separate inference sequences and does not provide Skydive's single-stream full-duplex behavior. [OpenAI's Skydive announcement](https://openai.com/index/meet-skydive/)
+LFM3-Omni’s native audio turns end before it generates a response. Helldive runs separate transcription and action sequences so it can act on partial speech while the complete utterance still streams. [llama.cpp realtime documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#realtime-conversation)
 
 ## Reproduce the speed test
 

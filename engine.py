@@ -56,7 +56,7 @@ class Engine:
                 self.process = await asyncio.create_subprocess_exec(
                     str(self.exe), "--model", str(self.model), "--mmproj", str(self.projector),
                     "--host", "127.0.0.1", "--port", str(port), "--alias", self.alias, "--api-key", token,
-                    "--ctx-size", "16384", "--parallel", "2", "--n-gpu-layers", "99",
+                    "--ctx-size", "24576", "--parallel", "3", "--n-gpu-layers", "99",
                     "--flash-attn", "on", "--reasoning", "off", "--no-reasoning-preserve",
                     "--temp", "0", "--top-k", "1", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1",
                     "--no-webui", "--no-slots", "--log-verbosity", "2",
@@ -106,7 +106,7 @@ class Engine:
         body = {
             "model": self.alias, "messages": messages, "stream": True,
             "max_tokens": limit, "temperature": 0, "cache_prompt": True,
-            "id_slot": 0, "timings_per_token": True,
+            "timings_per_token": True,
         }
         if tools:
             body.update(tools=tools, tool_choice="auto")
@@ -144,6 +144,19 @@ class Engine:
     async def realtime(self):
         return await self.client.ws_connect(self.url + "/v1/realtime?intent=transcription",
                                             heartbeat=15, max_msg_size=400_000)
+
+    async def preview_transcript(self, wav, language):
+        body = aiohttp.FormData()
+        body.add_field("file", wav, filename="speech.wav", content_type="audio/wav")
+        body.add_field("model", self.alias)
+        body.add_field("temperature", "0")
+        if language:
+            body.add_field("language", language)
+        async with asyncio.timeout(2.5):
+            async with self.client.post(self.url + "/v1/audio/transcriptions", data=body) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"Live transcription failed ({response.status}).")
+                return (await response.json())["text"].strip()
 
 
 async def gpu_memory():

@@ -50,12 +50,16 @@
         <div class="field"><label for="target">Control window</label><select id="target"><option value="">Choose window</option></select>
           <button id="refresh" class="icon-button" title="Refresh windows" aria-label="Refresh windows"><svg class="icon"><use href="#refresh-icon"/></svg></button>
         </div>
+        <div class="field"><label for="speech-language">Speech language</label><select id="speech-language">
+          <option value="en">English</option><option value="de">Deutsch</option><option value="">Detect automatically</option>
+        </select></div>
         <div id="preview" class="preview" hidden>
           <div id="vision" class="vision" hidden><img id="frame" alt="Live preview of the shared desktop"><i id="marker" class="marker" hidden></i></div>
         </div>
         <div class="options">
           <label><input id="hands-free" type="checkbox">Hands-free</label>
           <label><input id="speak" type="checkbox">Speak replies</label>
+          <label><input id="live-actions" type="checkbox" checked>Act while I speak</label>
           <label title="Available for Notepad, Calculator, and Paint"><input id="auto" type="checkbox" disabled>Auto in window</label>
         </div>
         <dl class="metrics">
