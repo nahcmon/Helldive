@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-mode="idle">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Helldive</title>
+  <link rel="icon" href="/assets/ember.png" type="image/png">
+  <link rel="stylesheet" href="/assets/helldive.css">
+  <script type="module" src="/assets/helldive.js"></script>
+</head>
+<body>
+  <main class="surface" aria-label="Helldive">
+    <button id="orb" class="orb" type="button" aria-label="Open Helldive" aria-controls="form" aria-expanded="false" title="Helldive · Ctrl+Shift+Space">
+      <img src="/assets/ember.png" alt="" width="52" height="52">
+      <i id="engine-dot" aria-hidden="true"></i>
+    </button>
+    <div id="ribbon" class="ribbon">
+      <button id="ribbon-detail" class="ribbon-text" type="button" aria-label="Show the current session"><span id="ribbon-text" role="status"></span></button>
+      <button id="ribbon-stop" class="icon-button stop" type="button" title="Stop Helldive" aria-label="Stop Helldive"><svg class="icon"><use href="#stop-icon"/></svg></button>
+    </div>
+    <form id="form" class="composer">
+      <textarea id="prompt" aria-label="Message" maxlength="4000" rows="1" placeholder="Give Helldive a command…"></textarea>
+      <button id="share" type="button" class="icon-button" title="Share screen" aria-label="Share screen" aria-pressed="false"><svg class="icon"><use href="#monitor"/></svg></button>
+      <button id="mic" type="button" class="icon-button" title="Start speaking" aria-label="Start speaking" aria-pressed="false"><svg class="icon"><use href="#microphone"/></svg></button>
+      <button id="send" class="icon-button accent" type="submit" title="Send message" aria-label="Send message" disabled><svg class="icon"><use href="#send-icon"/></svg></button>
+      <button id="panel-toggle" type="button" class="icon-button" title="Session and settings" aria-label="Session and settings" aria-controls="panel" aria-expanded="false"><svg class="icon"><use href="#more"/></svg></button>
+      <button id="stop" type="button" class="icon-button stop" title="Stop Helldive" aria-label="Stop session"><svg class="icon"><use href="#stop-icon"/></svg></button>
+    </form>
+
+    <section id="panel" class="panel" aria-label="Helldive session">
+      <header class="panel-header">
+        <div class="tabs" aria-label="Session views">
+          <button type="button" id="activity-tab" class="text-button selected" aria-controls="activity" aria-pressed="true">Session</button>
+          <button type="button" id="controls-tab" class="text-button" aria-controls="controls" aria-pressed="false">Settings</button>
+        </div>
+        <button id="reset" class="icon-button" title="Clear conversation" aria-label="Clear conversation"><svg class="icon"><use href="#add"/></svg></button>
+        <button id="panel-close" class="icon-button" title="Collapse session" aria-label="Collapse session"><svg class="icon"><use href="#minus"/></svg></button>
+      </header>
+      <div id="activity" class="activity">
+        <div id="content" class="content">
+          <p id="welcome" class="empty">Your session will appear here.</p>
+          <div id="messages" class="messages" role="log" aria-live="polite"></div>
+        </div>
+        <div id="approval" class="approval" hidden></div>
+        <div id="voice-indicator" class="voice-indicator" role="status" hidden></div>
+      </div>
+      <div id="controls" class="controls" hidden>
+        <div class="field"><label for="screens">Screen</label><select id="screens"><option value="">Detecting monitors…</option></select></div>
+        <div class="field"><label for="target">Control window</label><select id="target"><option value="">Choose window</option></select>
+          <button id="refresh" class="icon-button" title="Refresh windows" aria-label="Refresh windows"><svg class="icon"><use href="#refresh-icon"/></svg></button>
+        </div>
+        <div id="preview" class="preview" hidden>
+          <div id="vision" class="vision" hidden><img id="frame" alt="Live preview of the shared desktop"><i id="marker" class="marker" hidden></i></div>
+        </div>
+        <div class="options">
+          <label><input id="hands-free" type="checkbox">Hands-free</label>
+          <label><input id="speak" type="checkbox">Speak replies</label>
+          <label title="Available for Notepad, Calculator, and Paint"><input id="auto" type="checkbox" disabled>Auto in window</label>
+        </div>
+        <dl class="metrics">
+          <div><dt>First token</dt><dd id="first">—</dd></div>
+          <div><dt>Decode</dt><dd id="decode">—</dd></div>
+          <div><dt>GPU memory</dt><dd id="memory">—</dd></div>
+        </dl>
+        <p class="engine-info"><strong id="engine-status" role="status">Starting…</strong><span>LFM3-Omni-2B <span id="weights"></span></span></p>
+      </div>
+    </section>
+  </main>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="1"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="microphone" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3m-3 0h6"/></symbol>
+    <symbol id="send-icon" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+    <symbol id="stop-icon" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.75" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1" fill="currentColor"/><circle cx="12" cy="12" r="1" fill="currentColor"/><circle cx="19" cy="12" r="1" fill="currentColor"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M6 12h12"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M19.5 9a8 8 0 1 0 .4 5m-.4-10v5h-5"/></symbol>
+  </svg>
+</body>
+</html>
