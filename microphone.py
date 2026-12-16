@@ -34,7 +34,7 @@ class SpeechDetector:
     def __init__(self):
         from webrtcvad import Vad
 
-        self.vad = Vad(2)
+        self.vad = Vad(3)
         self.noise = 28.0
 
     def sample(self, packet):
@@ -45,10 +45,9 @@ class SpeechDetector:
         frames = (conditioned[i:i + 640] for i in range(0, len(conditioned), 640))
         votes = sum(self.vad.is_speech(frame, 16000) for frame in frames)
         speech = votes >= 2 and rms >= max(18, self.noise * 1.16)
-        loud = rms >= max(68, self.noise * 2.4)
-        if not (speech or loud):
+        if not speech:
             self.noise += .06 * (rms - self.noise)
-        return rms, speech or loud
+        return rms, speech
 
 
 @asynccontextmanager

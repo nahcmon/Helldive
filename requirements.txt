@@ -5,3 +5,4 @@ pythonnet>=3.0,<4; sys_platform == "win32"
 sounddevice>=0.5.1,<0.6; sys_platform == "win32"
 numpy>=1.26,<3
 webrtcvad-wheels>=2.0.14,<3
+onnx-asr[cpu,hub]>=0.13,<0.14

@@ -2,7 +2,8 @@ const $ = (id) => document.getElementById(id);
 let socket, ready = false, sharing = false, busy = false, current, frameURL;
 let markerTimer, approvalTimer, markerPoint;
 let audio, audioAt = 0, playback = new Set(), audioRemainder = new Uint8Array();
-let micActive = false, speaking = false, screenWanted = true;
+let micActive = false, dictating = false, screenWanted = true;
+let voiceDraft = "", draftTimer;
 let mode = "idle", activeTab = "activity", ribbonTimer, acting = false;
 const native = new URLSearchParams(location.search).has("dock");
 
@@ -58,7 +59,7 @@ function ribbon(text, linger = 0) {
   $("ribbon-text").textContent = text;
   if (mode === "idle" || mode === "activity") setMode("activity");
   if (linger) ribbonTimer = setTimeout(() => {
-    if (!busy && !speaking && !acting && mode === "activity") setMode("idle");
+    if (!busy && !dictating && !acting && mode === "activity") setMode("idle");
   }, linger);
 }
 
@@ -68,20 +69,28 @@ function engaged() {
 
 function availability() {
   send({ type: "availability", microphone: hands.checked, screen: screenWanted,
-    speak: speaker.checked, language: $("speech-language").value, device: $("mic-device").value });
+    device: $("mic-device").value });
 }
 
 function setMic(active) {
   micActive = active;
-  const button = $("mic");
-  button.setAttribute("aria-pressed", String(active));
-  button.title = active ? "Mute microphone" : "Enable microphone";
-  button.setAttribute("aria-label", button.title);
-  if (!speaking) {
-    $("voice-indicator").textContent = active ? "Listening for commands" : "";
-    $("voice-indicator").hidden = !active;
-  }
+  $("voice-indicator").textContent = active ? "Microphone listening" : "";
+  $("voice-indicator").hidden = !active;
   engaged();
+}
+
+function clearVoiceDraft() {
+  clearTimeout(draftTimer);
+  voiceDraft = "";
+  $("ribbon-detail").setAttribute("aria-label", "Show the current session");
+}
+
+function openComposer() {
+  if (voiceDraft && !prompt.value.trim()) {
+    prompt.value = voiceDraft;
+    clearVoiceDraft();
+  }
+  setMode("compose", true);
 }
 
 function send(event) {
@@ -210,43 +219,32 @@ function onEvent(event) {
     case "microphone_transcription":
       $("mic-status").textContent = event.error || "Transcription unavailable";
       $("mic-status").hidden = false;
+      if (!prompt.value.trim()) prompt.placeholder = $("mic-status").textContent;
       break;
-    case "voice_idle":
-      speaking = false;
-      setMic(micActive);
-      if (mode === "activity" && !busy && !acting) setMode("idle");
-      break;
-    case "voice_addressed":
-      stopPlayback();
-      speaking = true;
-      ribbon("Listening…");
-      break;
-    case "target": {
-      $("target").value = event.window?.id || "";
-      $("auto").checked = event.auto;
+    case "voice_capture": {
+      dictating = event.active;
+      const button = $("mic");
+      button.setAttribute("aria-pressed", String(dictating));
+      button.title = dictating ? "Finish dictating" : "Dictate a command";
+      button.setAttribute("aria-label", button.title);
+      prompt.placeholder = dictating ? "Listening…" : "Give Helldive a command…";
       break;
     }
-    case "voice_partial":
-      $("voice-indicator").textContent = event.text;
-      $("voice-indicator").hidden = !event.text;
-      if (event.text && mode === "activity") ribbon(event.text);
+    case "target": {
+      $("target").value = event.window?.id || "";
       break;
-    case "early_action":
-      if (mode === "activity" || mode === "idle") ribbon(event.text);
-      break;
-    case "voice_interrupted":
-      stopPlayback();
-      clearAction();
-      if (mode === "activity" || mode === "idle") ribbon("Paused · Listening…");
-      break;
-    case "voice_text":
-      speaking = false;
-      addMessage(event.text, "user");
-      setMic(micActive);
-      if (mode === "activity") ribbon(event.text);
-      break;
-    case "voice_timing":
+    }
+    case "voice_draft":
       $("first").title = `Last voice transcript: ${event.ms} ms after the end of speech`;
+      clearVoiceDraft();
+      voiceDraft = event.text;
+      if (event.manual && !prompt.value.trim()) {
+        openComposer();
+      } else {
+        $("ribbon-detail").setAttribute("aria-label", "Review voice command");
+        if (!busy && !acting) ribbon("Review voice command", 15000);
+        draftTimer = setTimeout(clearVoiceDraft, 15000);
+      }
       break;
     case "turn":
       busy = true;
@@ -268,14 +266,8 @@ function onEvent(event) {
       $("decode").textContent = event.decode > 0 ? `${event.decode.toFixed(0)} tok/s` : "—";
       $("decode").title = `Prefill ${Math.round(event.prompt || 0)} ms · Turn ${event.total} ms`;
       break;
-    case "review":
-      $("auto").parentElement.title = `${event.decision} · ${event.ms.toFixed(3)} ms`;
-      break;
     case "action_started": acting = true; engaged(); break;
     case "action_finished": acting = false; engaged(); break;
-    case "scene":
-      $("first").title += ` · ${event.count} earlier screen observation(s), newest ${event.age} ms ago`;
-      break;
     case "action": showAction(event); break;
     case "action_clear": clearAction(); break;
     case "mark": markPoint(event.x, event.y); break;
@@ -300,7 +292,8 @@ function onEvent(event) {
       current = null;
       busy = false;
       acting = false;
-      speaking = false;
+      dictating = false;
+      clearVoiceDraft();
       setShare(event.sharing);
       if (event.all) {
         hands.checked = false;
@@ -325,7 +318,6 @@ function connect() {
   socket.onopen = () => {
     $("send").disabled = !ready;
     syncPreview();
-    send({ type: "live_actions", enabled: $("live-actions").checked });
     availability();
   };
   socket.onmessage = ({ data }) => {
@@ -347,7 +339,8 @@ function connect() {
     setShare(false);
     clearAction();
     stopPlayback();
-    speaking = false;
+    clearVoiceDraft();
+    onEvent({ type: "voice_capture", active: false });
     setMic(false);
     busy = false;
     setTimeout(connect, 1500);
@@ -419,6 +412,7 @@ async function ask(text) {
   }
   stopPlayback();
   clearAction();
+  clearVoiceDraft();
   addMessage(text, "user");
   prompt.value = "";
   if (mode !== "details") setMode("activity");
@@ -465,7 +459,7 @@ function stop(all = false) {
     hands.checked = false;
     screenWanted = false;
   }
-  speaking = false;
+  clearVoiceDraft();
   stopPlayback();
   send({ type: "stop", all });
 }
@@ -482,28 +476,29 @@ prompt.addEventListener("keydown", (event) => {
 });
 $("share").addEventListener("click", share);
 $("orb").addEventListener("click", () => {
-  if (mode === "compose" || mode === "details") setMode(busy || speaking ? "activity" : "idle");
-  else setMode("compose", true);
+  if (mode === "compose" || mode === "details") setMode(busy || dictating || voiceDraft ? "activity" : "idle");
+  else openComposer();
 });
-$("ribbon-detail").addEventListener("click", () => { showTab("activity"); setMode("details"); });
+$("ribbon-detail").addEventListener("click", () => {
+  if (voiceDraft) openComposer();
+  else { showTab("activity"); setMode("details"); }
+});
 $("panel-toggle").addEventListener("click", () => setMode(mode === "details" ? "compose" : "details"));
 $("panel-close").addEventListener("click", () => setMode("compose", true));
 $("activity-tab").addEventListener("click", () => showTab("activity"));
 $("controls-tab").addEventListener("click", () => showTab("controls"));
 $("refresh").addEventListener("click", loadSources);
-$("live-actions").addEventListener("change", (event) => send({ type: "live_actions", enabled: event.target.checked }));
 $("target").addEventListener("change", (event) => send({ type: "target", id: event.target.value }));
-$("auto").addEventListener("change", (event) => send({ type: "auto", enabled: event.target.checked }));
 $("reset").addEventListener("click", () => { stop(); send({ type: "reset" }); });
 $("stop").addEventListener("click", () => stop(true));
 $("ribbon-stop").addEventListener("click", () => stop(true));
 $("mic").addEventListener("click", () => {
-  hands.checked = !hands.checked;
-  availability();
+  stopPlayback();
+  clearVoiceDraft();
+  send({ type: "voice_capture" });
 });
 hands.addEventListener("change", availability);
 $("mic-device").addEventListener("change", availability);
-$("speech-language").addEventListener("change", availability);
 speaker.addEventListener("change", async () => {
   if (speaker.checked) {
     try { await soundContext(); }
@@ -516,7 +511,7 @@ speaker.addEventListener("change", async () => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
-    if (busy || speaking || acting || playback.size) stop();
+    if (busy || dictating || acting || playback.size) stop();
     else setMode("idle");
   }
 });
@@ -525,7 +520,7 @@ window.addEventListener("resize", placeMarker);
 window.addEventListener("pagehide", () => socket?.close());
 if (native) {
   document.body.classList.add("native");
-  window.helldiveFocus = () => setMode(mode === "compose" ? "idle" : "compose", mode !== "compose");
+  window.helldiveFocus = () => mode === "compose" ? setMode("idle") : openComposer();
   window.helldiveStop = () => stop(true);
   window.addEventListener("pywebviewready", syncNative);
   new ResizeObserver(syncNative).observe($("panel"));

@@ -27,10 +27,3 @@ class KeyboardInputTests(unittest.TestCase):
         tools = {item["function"]["name"] for item in tools_for(True, None, "Refresh this tab.")}
         self.assertTrue({"key", "click", "inspect_desktop", "select_window"} <= tools)
         self.assertFalse({"refresh_tab", "select_browser_tab", "open_app"} & tools)
-
-    def test_auto_language_is_sent_as_an_unspecified_language(self):
-        from app import speech_language
-
-        self.assertEqual(speech_language("auto"), "")
-        self.assertEqual(speech_language(None), "")
-        self.assertEqual(speech_language("DE"), "de")

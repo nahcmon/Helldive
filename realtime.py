@@ -2,153 +2,80 @@
 
 import asyncio
 from base64 import b64encode
-from io import BytesIO
 import re
 from time import perf_counter
-import wave
 
-from aiohttp import ClientError
+from microphone import SpeechDetector
 
 PACKET_BYTES = 2560  # 80 ms of PCM16 at 16 kHz
-MARK = re.compile(r"^\s*(?:please\s+)?(?:point (?:at|to)|highlight|show me where(?: to click)?)\s+\w", re.I)
-CLICK = re.compile(r"^\s*(?:please\s+)?(?:click|tap|press)\s+(?:on\s+)?\w", re.I)
-CORRECTION = re.compile(
-    r"(?:^|[.,;!?…—]|\b(?:and then|then|but)\b)\s*(?:no[,.]?\s+)?"
-    r"(?P<cue>stop listening|nicht mehr zuhören|cancel(?: that)?|never mind|hold on|actually|wait\b(?!\s+for)|"
-    r"stop (?:now|that)|stop(?=\s*[.!?,;]|$)|no\s*,|stopp|warte\b(?!\s+auf)|abbrechen|doch nicht|nein\s*,)"
-    r"(?=\W|$)", re.I
-)
-
-
-def voice_correction(text):
-    matches = list(CORRECTION.finditer(text))
-    if matches:
-        match = matches[-1]
-        cue = match["cue"].lower().strip(" ,")
-        rest = text[match.end():]
-        if cue.startswith(("cancel", "stop", "abbrechen")) and not re.match(r"\s*[,.;—]|\s*(?:and then|then|dann)\b", rest, re.I):
-            rest = ""
-        rest = rest.lstrip(" ,.!—-")
-        rest = re.sub(r"^instead[,: ]+", "", rest, flags=re.I)
-        return cue, rest
-    return None
-
-
-def wav_bytes(pcm):
-    sample = BytesIO()
-    with wave.open(sample, "wb") as file:
-        file.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        file.writeframes(pcm)
-    return sample.getvalue()
+DIRECT_ADDRESS = re.compile(r"^(?:(?:hey|hi|hallo|hola|salut|ciao|oi)\s+)?[^\W\d_][\w'’-]*\s*[,，]", re.I)
 
 
 def could_be_directed(text):
     cleaned = text.strip(" .!?—")
     return bool(cleaned and not cleaned.startswith(('"', '“', "'"))
+                and not DIRECT_ADDRESS.match(cleaned)
                 and any(character.isalpha() for character in cleaned))
 
 
 class VoiceTurn:
-    def __init__(self, engine, on_partial, on_preview, language=""):
+    def __init__(self, engine, manual=False):
         self.engine = engine
-        self.language = language
-        self.on_partial = on_partial
+        self.manual = manual
         self.queue = asyncio.Queue(maxsize=64)
         self.pcm = bytearray()
         self.finished_at = None
-        self.started_at = perf_counter()
-        self.changed = asyncio.Event()
-        self.preview = ""
-        self.preview_tail = False
-        self.clause_pause = False
-        self.quiet_packets = 0
-        self.last_loud = 0
+        self.first_voiced = None
+        self.last_voiced = 0
         self.voiced_packets = 0
-        self.early = ()
-        self.corrected = False
-        self.addressed = False
-        self.address_check = ""
-        self.address_result = False
-        self.manual = False
-        self.preview_task = asyncio.create_task(self._preview(on_preview))
-        self.task = asyncio.create_task(self._run())
+        self.detector = None
+        self.task = None if manual else asyncio.create_task(self._run())
 
     def feed(self, chunk, spoken=None):
         if self.finished_at is not None or len(chunk) != PACKET_BYTES or len(self.pcm) >= 576_000:
             return
-        self.pcm.extend(chunk)
-        samples = memoryview(chunk).cast("h")
         if spoken is None:
-            spoken = sum(sample * sample for sample in samples) > len(samples) * 280 ** 2
+            if self.detector is None:
+                self.detector = SpeechDetector()
+            _, spoken = self.detector.sample(chunk)
         if spoken:
-            self.quiet_packets = 0
-            self.last_loud = len(self.pcm) // PACKET_BYTES
+            if self.first_voiced is None:
+                self.first_voiced = len(self.pcm)
+            self.last_voiced = len(self.pcm) + PACKET_BYTES
             self.voiced_packets += 1
-        else:
-            self.quiet_packets += 1
-        self.changed.set()
-        if not self.task.done():
+        self.pcm.extend(chunk)
+        if self.task and not self.task.done():
             try:
                 self.queue.put_nowait(chunk)
             except asyncio.QueueFull:
                 self.task.cancel()
 
+    def speech_pcm(self):
+        if self.voiced_packets < 3 or self.first_voiced is None:
+            return b""
+        return bytes(self.pcm[max(0, self.first_voiced - 3 * PACKET_BYTES):self.last_voiced + 3 * PACKET_BYTES])
+
     def end(self):
         self.finished_at = perf_counter()
-        self.changed.set()
-        if not self.task.done():
+        if self.task and not self.task.done():
             try:
                 self.queue.put_nowait(None)
             except asyncio.QueueFull:
                 self.task.cancel()
 
-    def fallback_wav(self):
-        return b64encode(wav_bytes(self.pcm)).decode("ascii")
-
     async def close(self):
-        self.task.cancel()
-        await self.stop_preview()
-        await asyncio.gather(self.task, return_exceptions=True)
-
-    async def stop_preview(self):
-        self.preview_task.cancel()
-        await asyncio.gather(self.preview_task, return_exceptions=True)
-
-    async def _preview(self, on_preview):
-        last_packet = 0
-        last_loud = 0
-        while self.finished_at is None:
-            await self.changed.wait()
-            self.changed.clear()
-            count = len(self.pcm) // PACKET_BYTES
-            pause = self.quiet_packets >= 2 and count - last_packet >= 4
-            interval = 4 if self.early else 6
-            if self.voiced_packets < 4 or count < 8 or self.last_loud == last_loud:
-                continue
-            if not pause and count - last_packet < interval:
-                continue
-            last_packet, last_loud = count, self.last_loud
-            self.clause_pause = pause
-            # Keep the whole opening clause and a bounded rolling view of later speech.
-            self.preview_tail = count > 62
-            window = self.pcm[-52 * PACKET_BYTES:] if self.preview_tail else self.pcm
-            try:
-                text = await self.engine.preview_transcript(wav_bytes(window), self.language)
-            except (ClientError, TimeoutError, RuntimeError, ValueError, KeyError):
-                continue
-            if self.finished_at is None and text and text != self.preview:
-                self.preview = text
-                await on_preview(self, text)
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
 
     async def _run(self):
         async with await self.engine.realtime() as socket:
             hello = await socket.receive_json(timeout=8)
             if hello["type"] != "session.created":
                 raise RuntimeError("The engine did not open a streaming audio session.")
-            session = {"type": "transcription", "max_output_tokens": 112}
-            if self.language:
-                session["audio"] = {"input": {"transcription": {"language": self.language}}}
-            await socket.send_json({"type": "session.update", "session": session})
+            await socket.send_json({"type": "session.update", "session": {
+                "type": "transcription", "max_output_tokens": 112,
+            }})
             update = await socket.receive_json(timeout=8)
             if update["type"] != "session.updated":
                 raise RuntimeError("The engine did not accept streaming transcription.")
@@ -161,15 +88,11 @@ class VoiceTurn:
                 await socket.send_json({"type": "input_audio_buffer.commit", "final": True})
 
             upload_task = asyncio.create_task(upload())
-            text = ""
             try:
                 async for message in socket:
                     event = message.json()
                     kind = event["type"]
-                    if kind == "conversation.item.input_audio_transcription.delta":
-                        text += event["delta"]
-                        await self.on_partial(text)
-                    elif kind == "conversation.item.input_audio_transcription.completed":
+                    if kind == "conversation.item.input_audio_transcription.completed":
                         return event["transcript"].strip()
                     elif kind == "error":
                         raise RuntimeError(event["error"]["message"])
