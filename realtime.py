@@ -29,6 +29,7 @@ REQUEST = re.compile(
     r"scroll\b|click\b|tap\b|press\b|type\b|write\b|move\b|drag\b|switch\b|select\b|"
     r"use\b|apply\b|dismiss\b|read\b|answer\b|check\b|close\b|save\b|copy\b|paste\b|"
     r"compare\b|summari[sz]e\b|take\b|make\b|turn\b|mute\b|unmute\b|look\b|continue\b|"
+    r"annotate\b|draw\b|sketch\b|put\b|edit\b|erase\b|remove\b|delete\b|resize\b|recolor\b|clear\b|"
     r"bitte\b|kannst du\b|öffne\b|starte\b|stopp\b|warte\b|suche\b|zeig\b|spiele\b|"
     r"aktualisiere\b|scroll(?:e)?\b|klick\b|drück\b|schreib\b|lies\b)", re.I
 )

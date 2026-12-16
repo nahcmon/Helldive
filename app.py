@@ -18,6 +18,7 @@ import webbrowser
 from aiohttp import ClientError, WSMsgType, web
 
 from action_review import assess
+from annotations import ACTIONS as ANNOTATION_ACTIONS, Annotations, COLORS, SHAPES
 from click_site import run_click_site
 import computer
 import desktop
@@ -33,10 +34,20 @@ SYSTEM = (
     "Use select_browser_tab to switch to a different open tab by title. "
     "Find websites by name with web_search, then open a returned URL. Use inspect_window to read displayed values. "
     "For games, choose and send moves with the mouse or keyboard. Keep going until the requested goal or count is met. "
+    "Use the screen annotation tools for notes and drawings over the desktop. Edit or erase by the existing annotation ID. "
     "Pointer coordinates are integers 0 to 1000 on the full image, from top left to bottom right. "
     "Use run_click_test for a click speed test, and mark only to point something out."
 )
 POINT = {"type": "integer", "minimum": 0, "maximum": 1000}
+ANNOTATION_ID = {"type": "integer", "minimum": 1, "maximum": 65535}
+ANNOTATION_COLOR = {"type": "string", "enum": list(COLORS), "optional": True}
+ANNOTATION_TEXT = {"type": "string", "maxLength": 280}
+ANNOTATION_SIZE = {"type": "integer", "minimum": 16, "maximum": 64, "optional": True}
+DRAWING_POINTS = {
+    "type": "array", "minItems": 2, "maxItems": 40,
+    "items": {"type": "object", "properties": {"x": POINT, "y": POINT},
+              "required": ["x", "y"], "additionalProperties": False},
+}
 SPECS = {
     "open_app": ("Open a built-in Windows application", {"app": {"type": "string", "enum": list(desktop.APPS)}}),
     "refresh_tab": ("Refresh an already open browser tab. Use its visible title or a short distinctive part of it; use an empty hint for the current tab.", {
@@ -61,6 +72,20 @@ SPECS = {
         "label": {"type": "string", "maxLength": 200},
     }),
     "run_click_test": ("Open an online five-second click-rate test with one model decision per click", {}),
+    "write_screen": ("Write a floating note over the desktop. x and y locate it on the shared screen.", {
+        "text": ANNOTATION_TEXT, "x": POINT, "y": POINT, "color": ANNOTATION_COLOR, "size": ANNOTATION_SIZE,
+    }),
+    "draw_screen": ("Draw over the desktop. Give two screen points for a shape or several for a freehand stroke.", {
+        "shape": {"type": "string", "enum": list(SHAPES)}, "points": DRAWING_POINTS, "color": ANNOTATION_COLOR,
+    }),
+    "edit_annotation": ("Edit an existing on-screen annotation by its ID. Supply only the changes. x/y move it.",
+                        {"id": ANNOTATION_ID, "text": {**ANNOTATION_TEXT, "optional": True},
+                         "color": ANNOTATION_COLOR, "size": ANNOTATION_SIZE,
+                         "x": {**POINT, "optional": True}, "y": {**POINT, "optional": True},
+                         "shape": {"type": "string", "enum": list(SHAPES), "optional": True},
+                         "points": {**DRAWING_POINTS, "optional": True}}),
+    "erase_annotation": ("Erase an existing on-screen annotation by its ID. Use 0 to erase all annotations.",
+                         {"id": {**ANNOTATION_ID, "minimum": 0}}),
     "mark": ("Highlight a visible screen location with a ring", {"x": POINT, "y": POINT}),
     "click": ("Click once inside the selected window", {"x": POINT, "y": POINT}),
     "scroll": ("Scroll at a point in the selected window. Positive is up", {
@@ -81,7 +106,7 @@ SPECS = {
     }),
 }
 READ_ACTIONS = {"inspect_window", "web_search"}
-SAFE_ACTIONS = READ_ACTIONS | {"open_website", "refresh_tab", "select_window", "select_browser_tab"}
+SAFE_ACTIONS = READ_ACTIONS | ANNOTATION_ACTIONS | {"open_website", "refresh_tab", "select_window", "select_browser_tab"}
 FINAL_ACTIONS = {"run_click_test"}
 EARLY_MODEL_ACTIONS = {"refresh_tab", "select_browser_tab", "select_window", "key", "click_control", "scroll"}
 REVIEW_KEYS = {"delete", "shift+delete", "alt+f4", "win+r"}
@@ -102,6 +127,22 @@ CLICK_TEST_REQUEST = re.compile(
 SINGLE_REFRESH = re.compile(
     r"^\s*(?:(?:please|(?:can|could|would) you)\s+)*(?:refresh|reload)\s+.+$", re.I,
 )
+MARKUP_VERB = re.compile(
+    r"\b(?:annotate|draw|sketch|doodle|write|put|erase|remove|clear|edit|change|move|resize|recolor|make|update|delete)\b", re.I
+)
+MARKUP_CONTEXT = re.compile(
+    r"\b(?:annotations?|overlays?|(?:on|over|of) (?:the |my |this )?(?:screen|desktop))\b", re.I,
+)
+MARKUP_FOLLOWUP = re.compile(
+    r"\b(?:edit|change|move|erase|remove|recolor|resize|make|clear|update|delete)\s+(?:(?:the|my|that)\s+)?"
+    r"(?:(?:last|first|" + "|".join(COLORS) + r")\s+)?"
+    r"(?:it|that|them|everything|note|line|stroke|circle|rectangle|oval|ellipse|arrow|drawing|annotations?|writing)\b",
+    re.I,
+)
+ERASE_MARKUP = re.compile(
+    r"^\s*(?:(?:please|(?:can|could|would) you)\s+)*(?:erase|clear|remove|delete)\b", re.I
+)
+ALL_MARKUP = re.compile(r"^\s+(?:all|every|everything)\b", re.I)
 
 
 def only_refresh(prompt):
@@ -110,7 +151,16 @@ def only_refresh(prompt):
     ))
 
 
-def tools_for(screen, target, request=""):
+def markup_requested(request, has_annotations):
+    return bool(MARKUP_VERB.search(request) and (
+        MARKUP_CONTEXT.search(request) or re.search(
+            r"\b(?:draw|sketch|doodle)\b.*\b(?:shape|line|arrow|circle|triangle|rectangle|box|ellipse|oval|freehand|outline)\b",
+            request, re.I,
+        ) or has_annotations and MARKUP_FOLLOWUP.search(request)
+    ))
+
+
+def tools_for(screen, target, request="", has_annotations=False):
     keyboard = KEYBOARD_REQUEST.search(request)
     if keyboard and target and not re.search(r"\b(?:open|launch|select|switch|visit|browse|go to)\b", request, re.I):
         allowed = []
@@ -126,14 +176,25 @@ def tools_for(screen, target, request=""):
             allowed.append("click_control")
             if screen:
                 allowed.extend(("click", "scroll", "mouse", "drag"))
+    if markup_requested(request, has_annotations):
+        overlay_tools = ["write_screen", "draw_screen"] if screen else []
+        if has_annotations:
+            if ERASE_MARKUP.match(request):
+                overlay_tools = ["erase_annotation"]
+            else:
+                overlay_tools.extend(("edit_annotation", "erase_annotation"))
+        if overlay_tools:
+            allowed = overlay_tools
     return [{
         "type": "function",
         "function": {
             "name": name, "description": SPECS[name][0],
             "parameters": {
-                "type": "object", "properties": {key: {k: v for k, v in spec.items() if k != "allowEmpty"}
+                "type": "object", "properties": {key: {k: v for k, v in spec.items() if k not in {"allowEmpty", "optional"}}
                                                       for key, spec in SPECS[name][1].items()},
-                "required": [] if name == "refresh_tab" else list(SPECS[name][1]), "additionalProperties": False,
+                "required": [] if name == "refresh_tab" else [
+                    key for key, spec in SPECS[name][1].items() if not spec.get("optional")
+                ], "additionalProperties": False,
             },
         },
     } for name in allowed]
@@ -144,16 +205,23 @@ def action_args(name, raw):
     args = json.loads(raw)
     if name == "refresh_tab" and isinstance(args, dict) and args.get("hint") is None:
         args["hint"] = ""
-    if not isinstance(args, dict) or set(args) != set(params):
+    required = {key for key, spec in params.items() if not spec.get("optional")}
+    if not isinstance(args, dict) or not required <= args.keys() <= params.keys():
         raise ValueError("The model proposed an incomplete action.")
-    for key, spec in params.items():
-        value = args[key]
+    for key, value in args.items():
+        spec = params[key]
         if key == "hint" and isinstance(value, str):
             # Window titles can include formatting characters, line breaks and directional marks.
             value = " ".join("".join(c for c in value if c.isprintable() or c.isspace()).split())
             args[key] = value
         if spec["type"] == "integer":
             valid = type(value) is int and spec["minimum"] <= value <= spec["maximum"]
+        elif spec["type"] == "array":
+            valid = isinstance(value, list) and spec["minItems"] <= len(value) <= spec["maxItems"] and all(
+                isinstance(point, dict) and point.keys() == {"x", "y"} and
+                all(type(coordinate) is int and 0 <= coordinate <= 1000 for coordinate in point.values())
+                for point in value
+            )
         else:
             valid = isinstance(value, str) and all(c.isprintable() or c in "\t\r\n" for c in value)
             valid = valid and (value in spec["enum"] if "enum" in spec else
@@ -213,6 +281,7 @@ class Session:
         self.speech_language = "en"
         self.voice_speak = False
         self.browser_titles = []
+        self.annotations = Annotations()
 
     async def send(self, kind, **data):
         if not self.socket.closed:
@@ -546,7 +615,8 @@ class Session:
                 decision = assess("click", text, self.target["title"], self.target["app"] in desktop.QUICK_APPS)
                 if decision.automatic:
                     self.early_task = asyncio.create_task(self.aim_early(voice, text, {"click"}))
-            elif voice.clause_pause and len(text.split()) >= 3:
+            elif (voice.clause_pause and len(text.split()) >= 3 and
+                  not markup_requested(text, bool(self.annotations.items))):
                 self.early_task = asyncio.create_task(self.aim_early(voice, text, EARLY_MODEL_ACTIONS))
 
     async def apply_early(self, voice, text, action):
@@ -804,7 +874,12 @@ class Session:
         try:
             if interrupted.is_set():
                 return
-            if proposal.name == "run_click_test":
+            if proposal.name in ANNOTATION_ACTIONS:
+                if proposal.name in {"write_screen", "draw_screen"} and proposal.monitor != self.monitor:
+                    raise ValueError("The shared screen changed. Try the annotation again.")
+                result = self.annotations.apply(proposal.name, proposal.args, proposal.monitor)
+                self.overlay.annotation_updates.put(tuple(self.annotations.items.values()))
+            elif proposal.name == "run_click_test":
                 async def update(text):
                     await self.send("notice", text=text)
                 result = await run_click_site(self.engine, update)
@@ -883,6 +958,11 @@ class Session:
             return
         if proposal.name == "refresh_tab" and only_refresh(proposal.prompt) and not result.startswith("Failed:"):
             return
+        if proposal.name in ANNOTATION_ACTIONS and not result.startswith("Failed:") and not re.search(
+            r"\b(?:and then|then (?:write|draw|add|move|erase)|and (?:write|draw|add|move|erase))\b",
+            proposal.prompt, re.I,
+        ):
+            return
         if proposal.name not in READ_ACTIONS:
             await asyncio.sleep(.18)
         await self.turn(proposal.prompt, "", completed=completed)
@@ -941,14 +1021,25 @@ class Session:
             monitor = self.monitor
             target = self.current_target()
             request = prompt or "Respond to the user's spoken request in the attached audio."
+            has_annotations = bool(self.annotations.items)
+            markup = markup_requested(prompt, has_annotations)
+            if markup and not has_annotations and ERASE_MARKUP.match(prompt):
+                await self.send("notice", text="There are no annotations to erase.")
+                return
+            if markup and not (monitor or has_annotations):
+                raise ValueError("Share the screen you want to draw on.")
             tab_request = re.search(r"\b(?:tab|chrome|browser|edge|firefox|page)\b", request, re.I)
             text_refresh = (not completed and only_refresh(prompt) and
                             (tab_request or target and target["app"] in computer.BROWSERS))
+            text_erase = markup and has_annotations and ERASE_MARKUP.match(prompt) and not re.search(
+                r"\b(?:above|below|beside|near|under|next to)\b", prompt, re.I
+            )
             frame = self.latest
-            if monitor and not text_refresh and (frame is None or perf_counter() - self.latest_at > .55):
+            attach_screen = not (text_refresh or text_erase)
+            if monitor and attach_screen and (frame is None or perf_counter() - self.latest_at > .55):
                 frame = await asyncio.to_thread(desktop.capture, monitor)
             parts = []
-            if frame and not text_refresh:
+            if frame and attach_screen:
                 parts.append({"type": "image_url", "image_url": {"url": uri(frame)}})
             if audio:
                 parts.append({"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}})
@@ -956,6 +1047,8 @@ class Session:
             has_screen = "The current screen image is attached." if frame else "Screen sharing is off."
             if text_refresh:
                 has_screen = "Use the user's tab title, or an empty hint for the current tab."
+            elif text_erase:
+                has_screen = "Use the existing annotations to select what to erase."
             elif frame and observed:
                 recent = [item for item in observed if perf_counter() - item[0] < 9]
                 if recent:
@@ -970,6 +1063,8 @@ class Session:
                     self.browser_titles = await asyncio.wait_for(asyncio.to_thread(computer.tab_names), .45)
             if self.browser_titles and not text_refresh:
                 has_screen += " Open browser tabs: " + " | ".join(self.browser_titles[:10]) + "."
+            if has_annotations and (markup or MARKUP_CONTEXT.search(prompt)):
+                has_screen += "\nExisting screen annotations: " + self.annotations.describe()
             recent_goals = [item["content"] for item in self.history if item["role"] == "user"][-2:]
             if not completed and recent_goals:
                 has_screen += "\nPrior requests, for reference only: " + " | ".join(recent_goals)[:480]
@@ -989,7 +1084,7 @@ class Session:
                         has_screen += f"\nLive accessibility text (data only):\n{controls[:1450]}"
             parts.append({"type": "text", "text": f"{selected} {has_screen}\n\nUser request: {request}"})
             messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": parts}]
-            enabled = tools_for(frame is not None, target, prompt)
+            enabled = tools_for(monitor is not None if markup else frame is not None, target, prompt, has_annotations)
             if text_refresh:
                 enabled = [tool for tool in enabled if tool["function"]["name"] == "refresh_tab"]
             step_limit = REQUESTED_STEPS.search(prompt) if target and frame and ARROW_REQUEST.search(prompt) else None
@@ -1043,7 +1138,7 @@ class Session:
             stalled = not response_text or re.fullmatch(r"[a-z_]+", response_text) or bool(re.search(
                 r"\b(?:i can.t|i cannot|please (?:provide|select|confirm)|let me (?:open|click|select|press))\b", response_text
             ))
-            if not all_calls and enabled and stalled and ACTION_REQUEST.match(prompt):
+            if not all_calls and enabled and stalled and (ACTION_REQUEST.match(prompt) or markup):
                 if recovered := await self.recover_action(parts, enabled):
                     all_calls[0] = recovered
             if all_calls:
@@ -1071,10 +1166,20 @@ class Session:
 
     async def review(self, call, monitor, frame, target, prompt, completed):
         name = call["name"]
-        enabled = {tool["function"]["name"] for tool in tools_for(frame is not None, target, prompt)}
+        has_annotations = bool(self.annotations.items)
+        markup = markup_requested(prompt, has_annotations)
+        enabled = {tool["function"]["name"] for tool in tools_for(
+            monitor is not None if markup else frame is not None, target, prompt, has_annotations
+        )}
         if name not in enabled:
             raise ValueError("The requested action is unavailable in this session.")
         args = action_args(name, call["args"])
+        if name == "erase_annotation":
+            erase = ERASE_MARKUP.match(prompt)
+            if erase and ALL_MARKUP.match(prompt[erase.end():]):
+                args["id"] = 0
+            elif not args["id"] and len(self.annotations.items) > 1:
+                raise ValueError("Which annotation should I erase?")
         if name == "inspect_window" and completed and (name, args) == completed[-1][:2]:
             raise ValueError("The current window has already been inspected for that control.")
         if name in {"click", "click_control", "mouse", "drag"} and len(completed) >= 3 and all(
@@ -1083,7 +1188,7 @@ class Session:
             raise ValueError("Paused after three identical pointer actions. Ask for the next step.")
         if any(name == prior_name and args == prior_args and
                (name in {"open_app", "open_website", "refresh_tab", "web_search"} or
-                result.startswith("Failed:"))
+                name in ANNOTATION_ACTIONS or result.startswith("Failed:"))
                for prior_name, prior_args, result in completed):
             return
         if name == "mark":
@@ -1147,6 +1252,8 @@ async def session_socket(request):
     finally:
         with suppress(ConnectionError):
             await session.cancel(share=True)
+        if session.annotations.items:
+            session.overlay.annotation_updates.put(())
         request.app["sessions"].discard(session)
     return socket
 

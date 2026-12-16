@@ -11,6 +11,7 @@ import threading
 from time import sleep
 
 from PIL import Image, ImageChops, ImageGrab, ImageStat
+from annotations import paint
 
 user = C.WinDLL("user32", use_last_error=True)
 kernel = C.WinDLL("kernel32", use_last_error=True)
@@ -423,6 +424,7 @@ def execute(name, args, monitor, frame, target, cancelled=lambda: False):
 class Overlay:
     def __init__(self):
         self.messages = queue.SimpleQueue()
+        self.annotation_updates = queue.SimpleQueue()
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -437,9 +439,51 @@ class Overlay:
         canvas.create_oval(5, 5, 71, 71, outline="#111414", width=8)
         canvas.create_oval(5, 5, 71, 71, outline="#ff7759", width=4)
         hide = None
+        layers = {}
+        place = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND,
+                    C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
+
+        def place_overlay(window, x, y, width, height):
+            window.update_idletasks()
+            handle = get_ancestor(window.winfo_id(), 2)
+            set_styles(handle, -20, get_styles(handle, -20) | 0x080000A0)
+            window.deiconify()
+            place(handle, W.HWND(-1), x, y, width, height, 0x0010 | 0x0040)
+
+        def render_annotations(snapshot):
+            current = monitors()
+            grouped = {}
+            for mark in snapshot:
+                if current.get(mark.monitor.id) == mark.monitor:
+                    grouped.setdefault(mark.monitor, []).append(mark)
+            for monitor in layers.keys() - grouped.keys():
+                window, _ = layers.pop(monitor)
+                window.destroy()
+            for monitor, marks in grouped.items():
+                left, top, right, bottom = monitor.bounds
+                width, height = right - left, bottom - top
+                if monitor not in layers:
+                    window = tk.Toplevel(root)
+                    window.withdraw()
+                    window.title("Helldive Annotations")
+                    window.overrideredirect(True)
+                    window.attributes("-topmost", True, "-transparentcolor", "#010203")
+                    surface = tk.Canvas(window, width=width, height=height, bg="#010203", highlightthickness=0)
+                    surface.pack(fill="both", expand=True)
+                    layers[monitor] = window, surface
+                    paint(surface, marks, width, height)
+                    place_overlay(window, left, top, width, height)
+                else:
+                    _, surface = layers[monitor]
+                    paint(surface, marks, width, height)
 
         def poll():
             nonlocal hide
+            snapshot = None
+            while not self.annotation_updates.empty():
+                snapshot = self.annotation_updates.get_nowait()
+            if snapshot is not None:
+                render_annotations(snapshot)
             while not self.messages.empty():
                 position = self.messages.get_nowait()
                 if hide:
@@ -449,13 +493,7 @@ class Overlay:
                     root.withdraw()
                     continue
                 x, y = position
-                root.update_idletasks()
-                handle = get_ancestor(root.winfo_id(), 2)
-                set_styles(handle, -20, get_styles(handle, -20) | 0x080000A0)
-                place = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND,
-                            C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
-                root.deiconify()
-                place(handle, W.HWND(-1), x - 38, y - 38, 76, 76, 0x0010 | 0x0040)
+                place_overlay(root, x - 38, y - 38, 76, 76)
                 hide = root.after(3500, root.withdraw)
             root.after(35, poll)
 

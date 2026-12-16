@@ -10,6 +10,8 @@ A local Windows accessibility assistant that uses LFM3-Omni-2B to see your scree
 4. If an action needs review, choose **Apply** or say **“Apply action.”**
 5. Say **“Wait”** or **“Cancel that”** to interrupt. **“Stop listening,”** the Stop button, and **Ctrl+Alt+Space** also release screen and microphone capture. Run [stop.bat](stop.bat) to shut down Helldive and its GPU worker.
 
+Say **“Write ‘check this’ near the top of the screen”**, **“Draw an arrow pointing at this button”**, or **“Draw a blue circle here.”** Follow up with **“Move the note left,”** **“Change it to ‘done’,”** or **“Erase all annotations.”** The notes and drawings float above your apps and pass mouse input through to them.
+
 Try **Describe my screen**, **Open Notepad**, or **Go to a click speed test website and test how fast you can click.** When approved, the last request runs a five-second round in an isolated Chromium session, makes one model decision per click, and reads the site's final count. This test needs internet access. [Click Speed Test](https://click-speed-test.com/)
 
 ## Engine
