@@ -7,7 +7,7 @@ import threading
 
 from PIL import Image
 
-from desktop import api, kernel, user
+from desktop import api, fit_on_display, get_state, kernel, user
 
 GDI = C.WinDLL("gdi32", use_last_error=True)
 PROC = C.WINFUNCTYPE(W.LPARAM, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
@@ -59,14 +59,25 @@ update_layer = api(user, "UpdateLayeredWindow", W.BOOL, W.HWND, W.HDC, C.POINTER
 affinity = api(user, "SetWindowDisplayAffinity", W.BOOL, W.HWND, W.DWORD)
 register_hotkey = api(user, "RegisterHotKey", W.BOOL, W.HWND, C.c_int, W.UINT, W.UINT)
 unregister_hotkey = api(user, "UnregisterHotKey", W.BOOL, W.HWND, C.c_int)
+cursor_pos = api(user, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
+place = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND, *(C.c_int,) * 4, W.UINT)
+timer = api(user, "SetTimer", C.c_size_t, W.HWND, C.c_size_t, W.UINT, C.c_void_p)
+kill_timer = api(user, "KillTimer", W.BOOL, W.HWND, C.c_size_t)
 
 
 class Ember:
-    def __init__(self, path: Path, on_click, *, capture=False, on_stop=None):
+    def __init__(self, path: Path, on_click, *, capture=False, on_stop=None,
+                 position=None, on_move=None, on_drop=None):
         self.path = path
         self.on_click = on_click
         self.capture = capture
         self.on_stop = on_stop
+        self.on_move = on_move
+        self.on_drop = on_drop
+        self.position = position
+        self.size = 60
+        self.drag_origin = None
+        self.dragged = False
         self.handle = None
         self.error = None
         self.ready = threading.Event()
@@ -103,7 +114,10 @@ class Ember:
         old = select_object(memory, surface)
         try:
             C.memmove(pointer, pixels, len(pixels))
-            position = W.POINT((user.GetSystemMetrics(0) - size) // 2, round(7 * dpi))
+            default = (user.GetSystemMetrics(0) - size) // 2, round(7 * dpi)
+            self.size = size
+            self.position = fit_on_display(*(self.position or default), size, size)
+            position = W.POINT(*self.position)
             extent = W.SIZE(size, size)
             origin = W.POINT(0, 0)
             blend = Blend(0, 0, 255, 1)
@@ -116,10 +130,44 @@ class Ember:
             delete_dc(memory)
             release_dc(None, display)
 
+    def _drag_step(self, done=False):
+        if self.drag_origin is None:
+            return
+        point = W.POINT()
+        cursor_pos(C.byref(point))
+        mouse_x, mouse_y, start_x, start_y = self.drag_origin
+        dx, dy = point.x - mouse_x, point.y - mouse_y
+        self.dragged = self.dragged or abs(dx) + abs(dy) >= 6
+        if self.dragged:
+            position = fit_on_display(start_x + dx, start_y + dy, self.size, self.size)
+            if position != self.position:
+                self.position = position
+                place(self.handle, None, *position, 0, 0, 0x0015)
+                if self.on_move:
+                    self.on_move()
+        if done:
+            self.drag_origin = None
+            kill_timer(self.handle, 1)
+            if self.dragged:
+                if self.on_drop:
+                    self.on_drop(self.position)
+            else:
+                self.on_click()
+
     def _run(self):
         @PROC
         def procedure(handle, message, wp, lp):
-            if message in {0x0202, 0x800A} or (message == 0x0312 and wp == 1):
+            if message == 0x0201:
+                point = W.POINT()
+                if cursor_pos(C.byref(point)):
+                    self.drag_origin = (point.x, point.y, *self.position)
+                    self.dragged = False
+                    timer(handle, 1, 16, None)
+                return 0
+            if message in {0x0202, 0x0113}:
+                self._drag_step(done=message == 0x0202 or not (get_state(1) & 0x8000))
+                return 0
+            if message == 0x800A or (message == 0x0312 and wp == 1):
                 self.on_click()
                 return 0
             if message == 0x0312 and wp == 2 and self.on_stop:

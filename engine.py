@@ -2,7 +2,7 @@
 
 import asyncio
 from base64 import b64encode
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from io import BytesIO
 import json
 import os
@@ -102,7 +102,7 @@ class Engine:
             "weights": "Q8_0" if self.model.name.endswith("Q8_0.gguf") else "BF16" if self.model == BF16 else self.model.stem,
         }
 
-    async def completion(self, messages, tools=None, limit=200, grammar=None):
+    async def completion(self, messages, tools=None, limit=200, grammar=None, serialize=True):
         body = {
             "model": self.alias, "messages": messages, "stream": True,
             "max_tokens": limit, "temperature": 0, "cache_prompt": True,
@@ -112,7 +112,7 @@ class Engine:
             body.update(tools=tools, tool_choice="auto")
         if grammar:
             body["grammar"] = grammar
-        async with self.gate:
+        async with self.gate if serialize else nullcontext():
             async with self.client.post(self.url + "/v1/chat/completions", json=body) as response:
                 if response.status != 200:
                     detail = await response.text()

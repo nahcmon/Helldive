@@ -11,7 +11,7 @@ from aiohttp import ClientError
 
 PACKET_BYTES = 2560  # 80 ms of PCM16 at 16 kHz
 OPEN = re.compile(
-    r"^\s*(?:hey helldive[,.]?\s+)?(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
     r"(?:open(?: up)?|launch|start)\s+(?:the\s+)?"
     r"(?P<app>notepad|calculator|paint)\b(?=\s*(?:\.(?=\s|$)|[,!?;—-]|$|(?:and|then|so|to|for me)\b))", re.I
 )
@@ -21,6 +21,17 @@ SCROLL = re.compile(
 )
 MARK = re.compile(r"^\s*(?:please\s+)?(?:point (?:at|to)|highlight|show me where(?: to click)?)\s+\w", re.I)
 CLICK = re.compile(r"^\s*(?:please\s+)?(?:click|tap|press)\s+(?:on\s+)?\w", re.I)
+REQUEST = re.compile(
+    r"^(?:please\b|(?:can|could|would|will) you\b|(?:i want|i need|i'd like) you to\b|"
+    r"what\b|where\b|how\b|who\b|which\b|"
+    r"open\b|launch\b|start\b|stop\b|wait\b|cancel\b|go\b|visit\b|refresh\b|reload\b|"
+    r"search\b|find\b|browse\b|play\b|show\b|share\b|tell\b|describe\b|highlight\b|point\b|"
+    r"scroll\b|click\b|tap\b|press\b|type\b|write\b|move\b|drag\b|switch\b|select\b|"
+    r"use\b|apply\b|dismiss\b|read\b|answer\b|check\b|close\b|save\b|copy\b|paste\b|"
+    r"compare\b|summari[sz]e\b|take\b|make\b|turn\b|mute\b|unmute\b|look\b|continue\b|"
+    r"bitte\b|kannst du\b|öffne\b|starte\b|stopp\b|warte\b|suche\b|zeig\b|spiele\b|"
+    r"aktualisiere\b|scroll(?:e)?\b|klick\b|drück\b|schreib\b|lies\b)", re.I
+)
 GERMAN_OPEN = re.compile(
     r"^\s*(?:bitte\s+)?(?:öffne|starte)\s+(?:(?:den|das|die)\s+)?"
     r"(?P<app>texteditor|editor|notepad|taschenrechner|rechner|paint)\b"
@@ -29,7 +40,7 @@ GERMAN_OPEN = re.compile(
 GERMAN_SCROLL = re.compile(r"^\s*(?:bitte\s+)?scroll(?:e)?\s+nach\s+(?P<direction>oben|unten)\b", re.I)
 CORRECTION = re.compile(
     r"(?:^|[.,;!?…—]|\b(?:and then|then|but)\b)\s*(?:no[,.]?\s+)?"
-    r"(?P<cue>stop helldive|stopp helldive|cancel(?: that)?|never mind|hold on|actually|wait\b(?!\s+for)|"
+    r"(?P<cue>stop listening|nicht mehr zuhören|cancel(?: that)?|never mind|hold on|actually|wait\b(?!\s+for)|"
     r"stop (?:now|that)|stop(?=\s*[.!?,;]|$)|no\s*,|stopp|warte\b(?!\s+auf)|abbrechen|doch nicht|nein\s*,)"
     r"(?=\W|$)", re.I
 )
@@ -74,6 +85,19 @@ def wav_bytes(pcm):
     return sample.getvalue()
 
 
+def could_be_directed(text, active=False):
+    cleaned = text.strip(" .!?—")
+    if not cleaned or cleaned.startswith(('"', '“', "'")):
+        return False
+    if active and voice_correction(cleaned):
+        return True
+    if len(cleaned.split()) < 2:
+        return False
+    return bool(REQUEST.match(cleaned) or
+                re.match(r"^(?:hey|ok(?:ay)?|hi)[,\s]+\w+[,!:]", cleaned, re.I) or
+                re.match(r"^[^,\s]+,\s+\w", cleaned))
+
+
 class VoiceTurn:
     def __init__(self, engine, on_partial, on_preview, language="en"):
         self.engine = engine
@@ -93,6 +117,10 @@ class VoiceTurn:
         self.early = ()
         self.early_text = ""
         self.corrected = False
+        self.addressed = False
+        self.address_check = ""
+        self.address_result = False
+        self.manual = False
         self.preview_task = asyncio.create_task(self._preview(on_preview))
         self.task = asyncio.create_task(self._run())
 

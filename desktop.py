@@ -34,6 +34,9 @@ is_visible = api(user, "IsWindowVisible", W.BOOL, W.HWND)
 is_minimized = api(user, "IsIconic", W.BOOL, W.HWND)
 restore_window = api(user, "ShowWindowAsync", W.BOOL, W.HWND, C.c_int)
 focus_window = api(user, "SetForegroundWindow", W.BOOL, W.HWND)
+attach_input = api(user, "AttachThreadInput", W.BOOL, W.DWORD, W.DWORD, W.BOOL)
+current_thread = api(kernel, "GetCurrentThreadId", W.DWORD)
+peek_message = api(user, "PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
 set_cursor = api(user, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
 get_state = api(user, "GetAsyncKeyState", W.SHORT, C.c_int)
 get_styles = api(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
@@ -73,6 +76,22 @@ def monitors():
 
     enum_monitors(None, None, add, 0)
     return displays
+
+
+def display_at(x, y):
+    displays = list(monitors().values())
+    return min(displays, key=lambda screen: (
+        max(screen.bounds[0] - x, 0, x - screen.bounds[2] + 1) ** 2
+        + max(screen.bounds[1] - y, 0, y - screen.bounds[3] + 1) ** 2
+    ), default=None)
+
+
+def fit_on_display(x, y, width, height, monitor=None):
+    monitor = monitor or display_at(x + width // 2, y + height // 2)
+    if monitor:
+        left, top, right, bottom = monitor.bounds
+        return max(left, min(x, right - width)), max(top, min(y, bottom - height))
+    return x, y
 
 
 def window_info(handle):
@@ -176,7 +195,13 @@ APPS = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.ex
 QUICK_APPS = {"notepad.exe", "calculatorapp.exe", "calculator.exe", "mspaint.exe", "paintapp.exe"}
 KEYS = {"enter": 0x0D, "tab": 0x09, "escape": 0x1B, "backspace": 0x08,
         "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
-        "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22}
+        "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+        "space": 0x20, "delete": 0x2E, "insert": 0x2D, "menu": 0x5D}
+KEYS.update({f"f{number}": 0x6F + number for number in range(1, 25)})
+KEYS.update({character.lower(): ord(character) for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"})
+MODIFIERS = {"ctrl": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B}
+EXTENDED = {"left", "right", "up", "down", "home", "end", "pageup", "pagedown", "insert", "delete", "menu"}
+MOUSE_BUTTONS = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}
 
 
 def key_pair(vk=0, scan=0, flags=0):
@@ -189,6 +214,58 @@ def emit(events):
     array = (Input * len(events))(*events)
     if send_input(len(array), array, C.sizeof(Input)) != len(array):
         raise ValueError("Windows did not accept the input. Check foreground and elevation.")
+
+
+def key_events(chord):
+    parts = chord.lower().replace(" ", "").split("+")
+    key = parts.pop()
+    if key not in KEYS or len(set(parts)) != len(parts) or any(part not in MODIFIERS for part in parts):
+        raise ValueError("Use a key or shortcut such as F5, Ctrl+R, Alt+Left, or Ctrl+Shift+Tab.")
+    mods = [key_pair(vk=MODIFIERS[part], flags=1 if part == "win" else 0) for part in parts]
+    return [pair[0] for pair in mods] + key_pair(vk=KEYS[key], flags=1 if key in EXTENDED else 0) + [
+        pair[1] for pair in reversed(mods)
+    ]
+
+
+def mouse_packet(flag, data=0):
+    return Input(0, InputData(mouse=Mouse(0, 0, data, flag, 0, 0)))
+
+
+def activate(handle, cancelled):
+    if cancelled():
+        raise ValueError("The action was interrupted.")
+    if is_minimized(handle):
+        restore_window(handle, 9)
+    if get_foreground() != handle:
+        focus_window(handle)
+        foreground = get_foreground()
+        if foreground and foreground != handle and not cancelled():
+            message = W.MSG()
+            peek_message(C.byref(message), None, 0, 0, 0)
+            thread, active = current_thread(), get_window_pid(foreground, None)
+            if active and active != thread and attach_input(thread, active, True):
+                try:
+                    if get_foreground() == foreground and not cancelled():
+                        focus_window(handle)
+                finally:
+                    attach_input(thread, active, False)
+        for _ in range(5):
+            if get_foreground() == handle or cancelled():
+                break
+            sleep(.018)
+    if get_foreground() != handle:
+        raise ValueError("Bring the selected window to the foreground and try again.")
+    if cancelled():
+        raise ValueError("The action was interrupted.")
+
+
+def click_point(target, x, y, cancelled):
+    handle = checked_target(target)
+    activate(handle, cancelled)
+    if get_ancestor(window_at_point(W.POINT(x, y)), 2) != handle:
+        raise ValueError("Another window covers that point.")
+    if not cancelled() and set_cursor(x, y) and not cancelled():
+        emit([mouse_packet(2), mouse_packet(4)])
 
 
 def type_into(handle, text, cancelled):
@@ -259,35 +336,49 @@ def execute(name, args, monitor, frame, target, cancelled=lambda: False):
         subprocess.Popen([os.path.join(os.environ["SystemRoot"], "System32", exe)])
         return f"Opened {args['app']}."
     handle = checked_target(target)
-    if name in {"click", "scroll"}:
+    if name in {"click", "scroll", "mouse", "drag"}:
         if monitor is None or frame is None:
             raise ValueError("Start sharing the selected screen before using the pointer.")
-        if get_foreground() != handle and not is_minimized(handle):
-            focus_window(handle)
+        activate(handle, cancelled)
         x, y = fresh_point(monitor, frame, args["x"], args["y"])
         if get_ancestor(window_at_point(W.POINT(x, y)), 2) != handle:
             raise ValueError("That point is outside the selected window or another window covers it.")
         if cancelled() or not set_cursor(x, y):
             raise ValueError("Windows blocked the pointer movement.")
-        if name == "click":
-            emit([Input(0, InputData(mouse=Mouse(0, 0, 0, flag, 0, 0))) for flag in (2, 4)])
+        if name == "drag":
+            end_x, end_y = monitor.point(args["to_x"], args["to_y"])
+            if get_ancestor(window_at_point(W.POINT(end_x, end_y)), 2) != handle:
+                raise ValueError("The drop point is outside the selected window.")
+            if cancelled():
+                return None
+            emit([mouse_packet(2)])
+            try:
+                for step in range(1, 13):
+                    if cancelled() or get_foreground() != handle:
+                        raise ValueError("Drag interrupted.")
+                    set_cursor(round(x + (end_x - x) * step / 12), round(y + (end_y - y) * step / 12))
+                    sleep(.015)
+            finally:
+                emit([mouse_packet(4)])
+        elif name == "scroll":
+            emit([mouse_packet(0x1000 if args.get("axis") == "horizontal" else 0x0800, args["lines"] * 120)])
         else:
-            emit([Input(0, InputData(mouse=Mouse(0, 0, args["lines"] * 120, 0x800, 0, 0)))])
+            button = args.get("button", "left")
+            count = args.get("count", 1)
+            if button != "move":
+                for index in range(count):
+                    if cancelled():
+                        return None
+                    if index:
+                        sleep(.045)
+                    if cancelled():
+                        return None
+                    emit([mouse_packet(flag) for flag in MOUSE_BUTTONS[button]])
     else:
-        if is_minimized(handle):
-            restore_window(handle, 9)
-        if get_foreground() != handle:
-            focus_window(handle)
-            for _ in range(5):
-                if get_foreground() == handle or cancelled():
-                    break
-                sleep(.018)
-        if get_foreground() != handle:
-            raise ValueError("Bring the selected window to the foreground and try again.")
-        if cancelled():
-            raise ValueError("The action was interrupted.")
+        activate(handle, cancelled)
         if name == "key":
-            emit(key_pair(vk=KEYS[args["key"]]))
+            emit(key_events(args["key"]))
+            return f"Pressed {args['key']} in {target['title']}."
         elif name == "type_text":
             type_into(handle, args["text"], cancelled)
     return f"{name.replace('_', ' ').capitalize()} applied in {target['title']}."

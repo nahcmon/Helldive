@@ -1,3 +1,6 @@
 aiohttp>=3.12,<4
 Pillow>=11,<13
 pywebview>=6.1,<7; sys_platform == "win32"
+pythonnet>=3.0,<4; sys_platform == "win32"
+sounddevice>=0.5.1,<0.6; sys_platform == "win32"
+numpy>=1.26,<3

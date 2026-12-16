@@ -2,6 +2,7 @@
 
 import ctypes as C
 from ctypes import wintypes as W
+import json
 import os
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from time import sleep
 import webbrowser
 
 from app import existing_app
-from desktop import api, close_handle, focus_window, kernel, user
+from desktop import api, close_handle, display_at, fit_on_display, focus_window, kernel, user
 from ember import Ember, post
 from engine import ROOT, RUNTIME
 
@@ -36,9 +37,11 @@ class Dock:
         self._closed = threading.Event()
         self._toggle = threading.Event()
         self._stop = threading.Event()
+        self._move = threading.Event()
         self._lock = threading.Lock()
         self._ember = None
         self._visible = False
+        self._view = ("idle", 0)
 
     def _handle(self):
         return int(self._window.native.Handle.ToInt64())
@@ -55,6 +58,7 @@ class Dock:
         if mode not in LAYOUTS or self._closed.is_set():
             return
         with self._lock:
+            self._view = (mode, panel_height)
             if mode == "idle":
                 if self._visible:
                     self._window.hide()
@@ -83,8 +87,17 @@ class Dock:
                 add_rect(shape, width - 418, 55, 410, height - 115, 28)
 
             real_width, real_height = pixels(width, height - 60)
-            x = max(0, (user.GetSystemMetrics(0) - real_width) // 2)
-            place_window(handle, W.HWND(-1), x, round(71 * scale), real_width, real_height, 0x0010)
+            if self._ember and self._ember.position:
+                left, top = self._ember.position
+                size = self._ember.size
+                screen = display_at(left + size // 2, top + size // 2)
+                x, y = left + (size - real_width) // 2, top + size + 4
+                if screen and y + real_height > screen.bounds[3]:
+                    y = top - real_height - 4
+                x, y = fit_on_display(x, y, real_width, real_height, screen)
+            else:
+                x, y = (user.GetSystemMetrics(0) - real_width) // 2, round(71 * scale)
+            place_window(handle, W.HWND(-1), x, y, real_width, real_height, 0x0010)
             if not window_region(handle, shape, True):
                 delete_region(shape)
             if os.environ.get("HELLDIVE_CAPTURE_DOCK") != "1":
@@ -94,9 +107,25 @@ class Dock:
                 self._visible = True
                 focus_window(handle)
 
+    def _save_position(self, position):
+        try:
+            pending = RUNTIME / "ember-position.tmp"
+            pending.write_text(json.dumps(list(position)), encoding="ascii")
+            pending.replace(RUNTIME / "ember-position.json")
+        except OSError:
+            pass
+
     def _watch(self):
+        position = None
+        try:
+            saved = json.loads((RUNTIME / "ember-position.json").read_text(encoding="ascii"))
+            if isinstance(saved, list) and len(saved) == 2 and all(type(value) is int for value in saved):
+                position = tuple(saved)
+        except (OSError, ValueError):
+            pass
         self._ember = Ember(ROOT / "web/ember.png", self._toggle.set,
-                            capture=os.environ.get("HELLDIVE_CAPTURE_DOCK") == "1", on_stop=self._stop.set)
+                            capture=os.environ.get("HELLDIVE_CAPTURE_DOCK") == "1", on_stop=self._stop.set,
+                            position=position, on_move=self._move.set, on_drop=self._save_position)
         try:
             self._ember.start()
         except RuntimeError as error:
@@ -106,6 +135,10 @@ class Dock:
         identity = RUNTIME / f"app-{PORT}.pid"
         checks = 0
         while not self._closed.wait(.065):
+            if self._move.is_set():
+                self._move.clear()
+                if self._visible:
+                    self.layout(*self._view)
             if self._stop.is_set():
                 self._stop.clear()
                 self._window.evaluate_js("window.helldiveStop?.()")

@@ -1,9 +1,17 @@
 import unittest
 
-from realtime import voice_action, voice_correction
+from realtime import could_be_directed, voice_action, voice_correction
 
 
 class LiveIntentTests(unittest.TestCase):
+    def test_natural_commands_can_reach_the_address_classifier(self):
+        self.assertTrue(could_be_directed("Open Calculator, please."))
+        self.assertTrue(could_be_directed("Could you refresh this tab?"))
+        self.assertTrue(could_be_directed("Wait.", active=True))
+        self.assertFalse(could_be_directed("Wait."))
+        self.assertFalse(could_be_directed("She told me to open Calculator."))
+        self.assertFalse(could_be_directed('"Open Calculator," he said.'))
+
     def test_explicit_launch_has_a_complete_app_name(self):
         phrase = "Could you open Calculator, and tell me when it's ready?"
         name, app, consumed = voice_action(phrase)
@@ -23,7 +31,7 @@ class LiveIntentTests(unittest.TestCase):
         self.assertEqual(voice_correction("Open Calculator. Wait, cancel that."), ("cancel that", ""))
         self.assertEqual(voice_correction("Open Calculator, actually open Paint."), ("actually", "open Paint."))
         self.assertEqual(voice_correction("Cancel Save."), ("cancel", ""))
-        self.assertEqual(voice_correction("Stop Helldive."), ("stop helldive", ""))
+        self.assertEqual(voice_correction("Stop listening."), ("stop listening", ""))
         self.assertIsNone(voice_correction("Wait for it to load"))
         self.assertIsNone(voice_correction("Stop sharing"))
 

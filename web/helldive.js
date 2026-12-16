@@ -2,8 +2,7 @@ const $ = (id) => document.getElementById(id);
 let socket, ready = false, sharing = false, busy = false, current, frameURL;
 let markerTimer, approvalTimer, markerPoint;
 let audio, audioAt = 0, playback = new Set(), audioRemainder = new Uint8Array();
-let micStream, micNode, micOpening = 0, speaking = false, quiet = 0, duration = 0, lead = [], onset = 0;
-let suppressMicUntil = 0;
+let micActive = false, speaking = false, screenWanted = true;
 let mode = "idle", activeTab = "activity", ribbonTimer, acting = false;
 const native = new URLSearchParams(location.search).has("dock");
 
@@ -64,7 +63,25 @@ function ribbon(text, linger = 0) {
 }
 
 function engaged() {
-  $("orb").dataset.engaged = String(sharing || Boolean(micStream) || busy || acting);
+  $("orb").dataset.engaged = String(sharing || micActive || busy || acting);
+}
+
+function availability() {
+  send({ type: "availability", microphone: hands.checked, screen: screenWanted,
+    speak: speaker.checked, language: $("speech-language").value });
+}
+
+function setMic(active) {
+  micActive = active;
+  const button = $("mic");
+  button.setAttribute("aria-pressed", String(active));
+  button.title = active ? "Mute microphone" : "Enable microphone";
+  button.setAttribute("aria-label", button.title);
+  if (!speaking) {
+    $("voice-indicator").textContent = active ? "Listening for commands" : "";
+    $("voice-indicator").hidden = !active;
+  }
+  engaged();
 }
 
 function send(event) {
@@ -168,7 +185,22 @@ function markPoint(x, y, ms = 3500) {
 
 function onEvent(event) {
   switch (event.type) {
-    case "sharing": setShare(event.active); break;
+    case "sharing":
+      screenWanted = event.active;
+      setShare(event.active);
+      break;
+    case "microphone":
+      setMic(event.active);
+      if (event.error) {
+        hands.checked = false;
+        addMessage(`Microphone unavailable. ${event.error}`, "error");
+      }
+      break;
+    case "voice_addressed":
+      stopPlayback();
+      speaking = true;
+      ribbon("Listening…");
+      break;
     case "target": {
       const quick = new Set(["notepad.exe", "calculatorapp.exe", "calculator.exe", "mspaint.exe", "paintapp.exe"]);
       $("target").value = event.window?.id || "";
@@ -190,9 +222,9 @@ function onEvent(event) {
       if (mode === "activity" || mode === "idle") ribbon("Paused · Listening…");
       break;
     case "voice_text":
+      speaking = false;
       addMessage(event.text, "user");
-      $("voice-indicator").textContent = hands.checked ? "Listening for speech" : "";
-      $("voice-indicator").hidden = !hands.checked;
+      setMic(micActive);
       if (mode === "activity") ribbon(event.text);
       break;
     case "voice_timing":
@@ -250,11 +282,12 @@ function onEvent(event) {
       current = null;
       busy = false;
       acting = false;
+      speaking = false;
       setShare(event.sharing);
       if (event.all) {
         hands.checked = false;
-        closeMic(false);
-        $("voice-indicator").hidden = true;
+        screenWanted = false;
+        setMic(false);
         setMode("idle");
       }
       engaged();
@@ -275,6 +308,7 @@ function connect() {
     $("send").disabled = !ready;
     syncPreview();
     send({ type: "live_actions", enabled: $("live-actions").checked });
+    availability();
   };
   socket.onmessage = ({ data }) => {
     if (typeof data === "string") {
@@ -295,8 +329,8 @@ function connect() {
     setShare(false);
     clearAction();
     stopPlayback();
-    closeMic(false);
-    hands.checked = false;
+    speaking = false;
+    setMic(false);
     busy = false;
     setTimeout(connect, 1500);
   };
@@ -339,12 +373,16 @@ async function loadSources() {
 }
 
 function share() {
-  if (sharing) return send({ type: "share", monitor: null });
+  if (sharing) {
+    screenWanted = false;
+    return send({ type: "share", monitor: null });
+  }
   const monitor = $("screens").value;
   if (!monitor) {
     addMessage("No screen is available to share.", "error");
     return false;
   }
+  screenWanted = true;
   return send({ type: "share", monitor });
 }
 
@@ -353,7 +391,7 @@ async function ask(text) {
     addMessage("The local engine is still starting or unavailable.", "error");
     return;
   }
-  if ($("auto").checked) await allowInput();
+  await allowInput();
   if (!send({ type: "ask", text, speak: speaker.checked })) {
     addMessage("Waiting for the local session to connect.", "error");
     return;
@@ -377,7 +415,6 @@ function stopPlayback() {
   playback.clear();
   audioAt = 0;
   audioRemainder = new Uint8Array();
-  suppressMicUntil = 0;
 }
 
 function playPCM(block) {
@@ -397,121 +434,17 @@ function playPCM(block) {
   source.connect(audio.destination);
   const begin = Math.max(audio.currentTime + 0.035, audioAt);
   audioAt = begin + buffer.duration;
-  suppressMicUntil = performance.now() + (audioAt - audio.currentTime) * 1000 + 230;
   playback.add(source);
   source.onended = () => playback.delete(source);
   source.start(begin);
 }
 
-function sendPCM(pcm) {
-  if (socket?.readyState !== WebSocket.OPEN || socket.bufferedAmount > 192_000) {
-    closeMic(false);
-    addMessage("Microphone connection interrupted.", "error");
-    return;
-  }
-  const data = new Uint8Array(1 + pcm.byteLength);
-  data[0] = 3;
-  data.set(new Uint8Array(pcm), 1);
-  socket.send(data);
-}
-
-function beginVoice() {
-  if (!send({ type: "voice_start", speak: speaker.checked, language: $("speech-language").value })) return false;
-  stopPlayback();
-  speaking = true;
-  quiet = duration = onset = 0;
-  $("voice-indicator").textContent = "Listening…";
-  $("voice-indicator").hidden = false;
-  if (mode !== "details") setMode("activity");
-  ribbon("Listening…");
-  return true;
-}
-
-function finishVoice(commit) {
-  if (!speaking) return;
-  speaking = false;
-  send({ type: commit ? "voice_end" : "voice_cancel" });
-  $("voice-indicator").textContent = commit ? "Transcribing…" : hands.checked ? "Listening for speech" : "";
-  $("voice-indicator").hidden = !(commit || hands.checked);
-  if (commit && mode === "activity") ribbon("Transcribing…");
-}
-
-function onMic({ data: { pcm, rms } }) {
-  if (!micStream) return;
-  if (hands.checked) {
-    if (!speaking) {
-      lead.push(pcm);
-      if (lead.length > 3) lead.shift();
-      const playing = performance.now() < suppressMicUntil;
-      onset = rms >= (playing ? .035 : .018) ? onset + 1 : 0;
-      if (onset < (playing ? 2 : 1) || !ready || !beginVoice()) return;
-      for (const chunk of lead) sendPCM(chunk);
-      lead = [];
-      return;
-    }
-    quiet = rms < .013 ? quiet + 1 : 0;
-    if (quiet >= 7 && duration > 4) {
-      finishVoice(true);
-      return;
-    }
-  }
-  if (speaking) {
-    sendPCM(pcm);
-    if (++duration >= 220) {
-      if (hands.checked) finishVoice(true);
-      else closeMic(true);
-    }
-  }
-}
-
-async function openMic() {
-  if (!ready || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error("Microphone needs a ready local engine and a supported browser.");
-  }
-  const generation = ++micOpening;
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
-  if (generation !== micOpening) {
-    stream.getTracks().forEach((track) => track.stop());
-    return false;
-  }
-  micStream = stream;
-  try {
-    const context = await soundContext();
-    await context.audioWorklet.addModule("/assets/audio-worklet.js");
-    if (generation !== micOpening) return false;
-    micNode = new AudioWorkletNode(context, "helldive-mic", { numberOfOutputs: 0 });
-    micNode.port.onmessage = onMic;
-    context.createMediaStreamSource(stream).connect(micNode);
-    $("mic").setAttribute("aria-pressed", "true");
-    $("mic").setAttribute("aria-label", "Finish speaking");
-    engaged();
-    return true;
-  } catch (error) {
-    closeMic(false);
-    throw error;
-  }
-}
-
-function closeMic(commit) {
-  micOpening++;
-  finishVoice(commit && duration >= 2);
-  micStream?.getTracks().forEach((track) => track.stop());
-  micStream = null;
-  micNode?.port.close();
-  micNode?.disconnect();
-  micNode = null;
-  lead = [];
-  onset = 0;
-  $("mic").setAttribute("aria-pressed", "false");
-  $("mic").setAttribute("aria-label", "Start speaking");
-  engaged();
-}
-
 function stop(all = false) {
-  if (all) hands.checked = false;
-  closeMic(false);
+  if (all) {
+    hands.checked = false;
+    screenWanted = false;
+  }
+  speaking = false;
   stopPlayback();
   send({ type: "stop", all });
 }
@@ -543,43 +476,21 @@ $("auto").addEventListener("change", (event) => send({ type: "auto", enabled: ev
 $("reset").addEventListener("click", () => { stop(); send({ type: "reset" }); });
 $("stop").addEventListener("click", () => stop(true));
 $("ribbon-stop").addEventListener("click", () => stop(true));
-$("mic").addEventListener("click", async () => {
-  if (hands.checked && micStream) {
-    hands.checked = false;
-    closeMic(speaking);
-    return;
-  }
-  if (micStream) {
-    closeMic(true);
-    return;
-  }
-  try {
-    if (await openMic()) beginVoice();
-  } catch (error) {
-    addMessage(error.message, "error");
-  }
+$("mic").addEventListener("click", () => {
+  hands.checked = !hands.checked;
+  availability();
 });
-hands.addEventListener("change", async () => {
-  closeMic(false);
-  if (!hands.checked) {
-    $("voice-indicator").textContent = "";
-    $("voice-indicator").hidden = true;
-    return;
-  }
-  try {
-    if (await openMic()) {
-      $("voice-indicator").textContent = "Listening for speech";
-      $("voice-indicator").hidden = false;
-    }
-  } catch (error) {
-    hands.checked = false;
-    addMessage(error.message, "error");
-  }
-});
+hands.addEventListener("change", availability);
+$("speech-language").addEventListener("change", availability);
 speaker.addEventListener("change", async () => {
-  if (!speaker.checked) { stopPlayback(); send({type: "speak", enabled: false}); return; }
-  try { await soundContext(); }
-  catch (error) { speaker.checked = false; addMessage(error.message, "error"); }
+  if (speaker.checked) {
+    try { await soundContext(); }
+    catch (error) { speaker.checked = false; addMessage(error.message, "error"); }
+  } else {
+    stopPlayback();
+    send({ type: "speak", enabled: false });
+  }
+  availability();
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -589,7 +500,7 @@ document.addEventListener("keydown", (event) => {
 });
 $("frame").addEventListener("load", placeMarker);
 window.addEventListener("resize", placeMarker);
-window.addEventListener("pagehide", () => { closeMic(false); socket?.close(); });
+window.addEventListener("pagehide", () => socket?.close());
 if (native) {
   document.body.classList.add("native");
   window.helldiveFocus = () => setMode(mode === "compose" ? "idle" : "compose", mode !== "compose");

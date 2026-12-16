@@ -22,7 +22,7 @@
     <form id="form" class="composer">
       <textarea id="prompt" aria-label="Message" maxlength="4000" rows="1" placeholder="Give Helldive a command…"></textarea>
       <button id="share" type="button" class="icon-button" title="Share screen" aria-label="Share screen" aria-pressed="false"><svg class="icon"><use href="#monitor"/></svg></button>
-      <button id="mic" type="button" class="icon-button" title="Start speaking" aria-label="Start speaking" aria-pressed="false"><svg class="icon"><use href="#microphone"/></svg></button>
+      <button id="mic" type="button" class="icon-button" title="Enable microphone" aria-label="Enable microphone" aria-pressed="false"><svg class="icon"><use href="#microphone"/></svg></button>
       <button id="send" class="icon-button accent" type="submit" title="Send message" aria-label="Send message" disabled><svg class="icon"><use href="#send-icon"/></svg></button>
       <button id="panel-toggle" type="button" class="icon-button" title="Session and settings" aria-label="Session and settings" aria-controls="panel" aria-expanded="false"><svg class="icon"><use href="#more"/></svg></button>
       <button id="stop" type="button" class="icon-button stop" title="Stop Helldive" aria-label="Stop session"><svg class="icon"><use href="#stop-icon"/></svg></button>
@@ -57,7 +57,7 @@
           <div id="vision" class="vision" hidden><img id="frame" alt="Live preview of the shared desktop"><i id="marker" class="marker" hidden></i></div>
         </div>
         <div class="options">
-          <label><input id="hands-free" type="checkbox">Hands-free</label>
+          <label><input id="hands-free" type="checkbox" checked>Always listen</label>
           <label><input id="speak" type="checkbox">Speak replies</label>
           <label><input id="live-actions" type="checkbox" checked>Act while I speak</label>
           <label title="Available for Notepad, Calculator, and Paint"><input id="auto" type="checkbox" disabled>Auto in window</label>
