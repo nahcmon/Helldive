@@ -11,7 +11,7 @@ from time import sleep
 import webbrowser
 
 from app import existing_app
-from desktop import api, close_handle, display_at, fit_on_display, focus_window, kernel, user
+from desktop import api, close_handle, display_at, fit_on_display, focus_window, get_styles, kernel, set_styles, user
 from ember import Ember, post
 from engine import ROOT, RUNTIME
 
@@ -26,6 +26,7 @@ window_region = api(user, "SetWindowRgn", C.c_int, W.HWND, W.HANDLE, W.BOOL)
 place_window = api(user, "SetWindowPos", W.BOOL, W.HWND, W.HWND, *(C.c_int,) * 4, W.UINT)
 display_affinity = api(user, "SetWindowDisplayAffinity", W.BOOL, W.HWND, W.DWORD)
 get_dpi = api(user, "GetDpiForWindow", W.UINT, W.HWND)
+show_window = api(user, "ShowWindow", W.BOOL, W.HWND, C.c_int)
 find_window = api(user, "FindWindowW", W.HWND, W.LPCWSTR, W.LPCWSTR)
 mutex = api(kernel, "CreateMutexW", W.HANDLE, W.LPVOID, W.BOOL, W.LPCWSTR)
 allow_foreground = api(user, "AllowSetForegroundWindow", W.BOOL, W.DWORD)
@@ -58,6 +59,7 @@ class Dock:
         if mode not in LAYOUTS or self._closed.is_set():
             return
         with self._lock:
+            previous_mode = self._view[0]
             self._view = (mode, panel_height)
             if mode == "idle":
                 if self._visible:
@@ -102,9 +104,15 @@ class Dock:
                 delete_region(shape)
             if os.environ.get("HELLDIVE_CAPTURE_DOCK") != "1":
                 display_affinity(handle, 0x11)
+            styles = get_styles(handle, -20)
+            set_styles(handle, -20, styles | 0x08000000 if mode == "activity" else styles & ~0x08000000)
             if not self._visible:
-                self._window.show()
+                if mode == "activity":
+                    show_window(handle, 4)
+                else:
+                    self._window.show()
                 self._visible = True
+            if mode != "activity" and mode != previous_mode:
                 focus_window(handle)
 
     def _save_position(self, position):

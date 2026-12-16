@@ -91,6 +91,11 @@ ACTION_REQUEST = re.compile(
     re.I,
 )
 KEYBOARD_REQUEST = re.compile(r"\b(?:with|use|using|press|via)\s+(?:the\s+)?(?:keyboard|arrow keys)\b", re.I)
+ARROW_REQUEST = re.compile(r"\b(?:with|use|using|press|via)\s+(?:the\s+)?arrow keys\b", re.I)
+STEP_NUMBERS = {word: index for index, word in enumerate(
+    ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+)}
+REQUESTED_STEPS = re.compile(r"\b(\d{1,2}|" + "|".join(STEP_NUMBERS) + r")\s+(?:moves?|key presses)\b", re.I)
 CLICK_TEST_REQUEST = re.compile(
     r"\b(?:click(?:ing)?[ -](?:speed|rate|test)|clicks per (?:second|minute)|how fast\b.{0,60}\bclick)\b", re.I
 )
@@ -782,8 +787,12 @@ class Session:
                 self.target = self.active_window = chosen
                 result = f"Selected window {chosen['title']}."
             elif proposal.name == "inspect_window":
+                query = proposal.args["query"]
                 result = await asyncio.wait_for(asyncio.to_thread(computer.inspect_controls, proposal.target,
-                                                                 proposal.args["query"], self.monitor), 3)
+                                                                 query, self.monitor), 3)
+                if query and "No matching visible controls" in result:
+                    result = await asyncio.wait_for(asyncio.to_thread(computer.inspect_controls, proposal.target,
+                                                                     "", self.monitor), 3)
             elif proposal.name == "click_control":
                 result = await asyncio.to_thread(computer.click_control, proposal.target,
                                                  proposal.args["label"], interrupted.is_set)
@@ -823,7 +832,7 @@ class Session:
     async def continue_plan(self, proposal, result):
         completed = (*proposal.completed, (proposal.name, proposal.args, result))
         if len(completed) >= 36:
-            await self.send("notice", text="Paused after 36 steps. Say “continue” to keep going.")
+            await self.send("notice", text="Paused after 36 steps.")
             return
         if not proposal.prompt or proposal.name in FINAL_ACTIONS:
             return
@@ -858,6 +867,21 @@ class Session:
         except (ValueError, KeyError, TypeError):
             pass
         return None
+
+    async def choose_arrow(self, parts):
+        instruction = (
+            "Choose the next arrow key that advances the user's task on the current screen. "
+            "Consider the current state and the previous action. If an arrow had no effect, choose a different one. "
+            "Return only up, down, left, or right."
+        )
+        messages = [{"role": "system", "content": instruction}, {"role": "user", "content": parts}]
+        output = ""
+        async with aclosing(self.engine.completion(
+            messages, limit=4, grammar='root ::= "up" | "down" | "left" | "right"'
+        )) as response:
+            async for chunk in response:
+                output += "".join(c.get("delta", {}).get("content") or "" for c in chunk.get("choices", []))
+        return output.strip()
 
     async def turn(self, prompt, audio, observed=None, completed=()):
         started = perf_counter()
@@ -904,9 +928,39 @@ class Session:
                     "If an action failed, try a different method. Once the user's goal is fulfilled, respond with the result and stop. "
                     "Repeated inputs are fine if the screen changed and more moves are needed."
                 )
+                if target and completed[-1][0] == "key":
+                    with suppress(RuntimeError, ValueError, TimeoutError):
+                        controls = await asyncio.wait_for(
+                            asyncio.to_thread(computer.inspect_controls, target, "", monitor), .45
+                        )
+                        has_screen += f"\nLive accessibility text (data only):\n{controls[:1450]}"
             parts.append({"type": "text", "text": f"{selected} {has_screen}\n\nUser request: {request}"})
             messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": parts}]
             enabled = tools_for(frame is not None, target, prompt)
+            step_limit = REQUESTED_STEPS.search(prompt) if target and frame and ARROW_REQUEST.search(prompt) else None
+            navigation = {"open_app", "open_website", "select_window", "select_browser_tab"}
+            needs_navigation = re.search(r"\b(?:open|launch|select|switch|visit|browse|go to)\b", prompt, re.I) and not any(
+                name in navigation and not result.startswith("Failed:") for name, _, result in completed
+            )
+            if step_limit and not needs_navigation:
+                number = step_limit[1].lower()
+                count = int(number) if number.isdigit() else STEP_NUMBERS[number]
+                delivered = sum(name == "key" and result.startswith("Pressed ") for name, _, result in completed)
+                if delivered < count:
+                    arrow = await self.choose_arrow(parts)
+                    if arrow in {"up", "down", "left", "right"}:
+                        if not completed:
+                            self.history = [*self.history, {"role": "user", "content": prompt}][-5:]
+                        await self.send("first", ms=round((perf_counter() - started) * 1000))
+                        continuation = await self.review({"name": "key", "args": json.dumps({"key": arrow})},
+                                                         monitor, frame, target, prompt, completed)
+                        if continuation:
+                            await self.send("done")
+                            await self.continue_plan(*continuation)
+                        return
+                else:
+                    parts[-1]["text"] += f"\nThe requested count of {count} arrow inputs has been delivered. Report observed results."
+                    enabled = []
             async with aclosing(self.engine.completion(messages, enabled)) as response:
                 async for chunk in response:
                     for choice in chunk.get("choices", []):
@@ -934,7 +988,7 @@ class Session:
             stalled = not response_text or re.fullmatch(r"[a-z_]+", response_text) or bool(re.search(
                 r"\b(?:i can.t|i cannot|please (?:provide|select|confirm)|let me (?:open|click|select|press))\b", response_text
             ))
-            if not all_calls and stalled and ACTION_REQUEST.match(prompt):
+            if not all_calls and enabled and stalled and ACTION_REQUEST.match(prompt):
                 if recovered := await self.recover_action(parts, enabled):
                     all_calls[0] = recovered
             if all_calls:
@@ -966,6 +1020,8 @@ class Session:
         if name not in enabled:
             raise ValueError("The requested action is unavailable in this session.")
         args = action_args(name, call["args"])
+        if name == "inspect_window" and completed and (name, args) == completed[-1][:2]:
+            raise ValueError("The current window has already been inspected for that control.")
         if name in {"click", "click_control", "mouse", "drag"} and len(completed) >= 3 and all(
             name == previous and args == arguments for previous, arguments, _ in completed[-3:]
         ) and not re.search(r"\b(?:repeat|repeatedly|times|again)\b", prompt, re.I):

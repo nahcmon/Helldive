@@ -34,10 +34,8 @@ is_visible = api(user, "IsWindowVisible", W.BOOL, W.HWND)
 is_minimized = api(user, "IsIconic", W.BOOL, W.HWND)
 restore_window = api(user, "ShowWindowAsync", W.BOOL, W.HWND, C.c_int)
 focus_window = api(user, "SetForegroundWindow", W.BOOL, W.HWND)
-attach_input = api(user, "AttachThreadInput", W.BOOL, W.DWORD, W.DWORD, W.BOOL)
-current_thread = api(kernel, "GetCurrentThreadId", W.DWORD)
-peek_message = api(user, "PeekMessageW", W.BOOL, C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT)
 set_cursor = api(user, "SetCursorPos", W.BOOL, C.c_int, C.c_int)
+get_cursor = api(user, "GetCursorPos", W.BOOL, C.POINTER(W.POINT))
 get_state = api(user, "GetAsyncKeyState", W.SHORT, C.c_int)
 get_styles = api(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
 set_styles = api(user, "SetWindowLongW", W.LONG, W.HWND, C.c_int, W.LONG)
@@ -190,6 +188,7 @@ class ThreadInfo(C.Structure):
 
 
 send_input = api(user, "SendInput", W.UINT, W.UINT, C.POINTER(Input), C.c_int)
+map_key = api(user, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
 get_thread_info = api(user, "GetGUIThreadInfo", W.BOOL, W.DWORD, C.POINTER(ThreadInfo))
 APPS = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe"}
 QUICK_APPS = {"notepad.exe", "calculatorapp.exe", "calculator.exe", "mspaint.exe", "paintapp.exe"}
@@ -200,12 +199,20 @@ KEYS = {"enter": 0x0D, "tab": 0x09, "escape": 0x1B, "backspace": 0x08,
 KEYS.update({f"f{number}": 0x6F + number for number in range(1, 25)})
 KEYS.update({character.lower(): ord(character) for character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"})
 MODIFIERS = {"ctrl": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B}
-EXTENDED = {"left", "right", "up", "down", "home", "end", "pageup", "pagedown", "insert", "delete", "menu"}
+# Windows can map these virtual keys to the same scan codes as the numeric keypad.
+NAVIGATION_KEYS = {"left", "right", "up", "down", "home", "end", "pageup", "pagedown", "insert", "delete"}
 MOUSE_BUTTONS = {"left": (2, 4), "right": (8, 16), "middle": (32, 64)}
 
 
 def key_pair(vk=0, scan=0, flags=0):
     return [Input(1, InputData(key=Keyboard(vk, scan, flags | extra, 0, 0))) for extra in (0, 2)]
+
+
+def physical_key(vk, extended=False):
+    scan = map_key(vk, 4)
+    if not scan:
+        return key_pair(vk=vk, flags=int(extended))
+    return key_pair(scan=scan & 0xff, flags=0x08 | int(extended or scan >> 8 == 0xe0))
 
 
 def emit(events):
@@ -218,17 +225,47 @@ def emit(events):
 
 def key_events(chord):
     parts = chord.lower().replace(" ", "").split("+")
-    key = parts.pop()
+    key = parts.pop().removeprefix("arrow")
     if key not in KEYS or len(set(parts)) != len(parts) or any(part not in MODIFIERS for part in parts):
         raise ValueError("Use a key or shortcut such as F5, Ctrl+R, Alt+Left, or Ctrl+Shift+Tab.")
-    mods = [key_pair(vk=MODIFIERS[part], flags=1 if part == "win" else 0) for part in parts]
-    return [pair[0] for pair in mods] + key_pair(vk=KEYS[key], flags=1 if key in EXTENDED else 0) + [
+    mods = [physical_key(MODIFIERS[part]) for part in parts]
+    return [pair[0] for pair in mods] + physical_key(KEYS[key], extended=key in NAVIGATION_KEYS) + [
         pair[1] for pair in reversed(mods)
     ]
 
 
 def mouse_packet(flag, data=0):
     return Input(0, InputData(mouse=Mouse(0, 0, data, flag, 0, 0)))
+
+
+def click_caption(handle, cancelled):
+    rect, previous = W.RECT(), W.POINT()
+    if get_state(1) & 0x8000 or not get_window_rect(handle, C.byref(rect)) or not get_cursor(C.byref(previous)):
+        return
+    for offset in (8, 16, 24, 32):
+        y = rect.top + offset
+        if y >= rect.bottom:
+            break
+        for column in (6, 5, 7, 4, 8, 3, 9, 2, 1):
+            if cancelled() or get_foreground() == handle:
+                return
+            x = rect.left + (rect.right - rect.left) * column // 10
+            if get_ancestor(window_at_point(W.POINT(x, y)), 2) != handle:
+                continue
+            hit = C.c_size_t()
+            packed = (x & 0xffff) | ((y & 0xffff) << 16)
+            send_message(handle, 0x0084, 0, packed, 2, 30, C.byref(hit))
+            if hit.value != 2 or cancelled() or not set_cursor(x, y):
+                continue
+            try:
+                if not cancelled() and get_ancestor(window_at_point(W.POINT(x, y)), 2) == handle:
+                    emit([mouse_packet(2), mouse_packet(4)])
+                    sleep(.035)
+            finally:
+                point = W.POINT()
+                if get_cursor(C.byref(point)) and (point.x, point.y) == (x, y):
+                    set_cursor(previous.x, previous.y)
+            return
 
 
 def activate(handle, cancelled):
@@ -238,17 +275,8 @@ def activate(handle, cancelled):
         restore_window(handle, 9)
     if get_foreground() != handle:
         focus_window(handle)
-        foreground = get_foreground()
-        if foreground and foreground != handle and not cancelled():
-            message = W.MSG()
-            peek_message(C.byref(message), None, 0, 0, 0)
-            thread, active = current_thread(), get_window_pid(foreground, None)
-            if active and active != thread and attach_input(thread, active, True):
-                try:
-                    if get_foreground() == foreground and not cancelled():
-                        focus_window(handle)
-                finally:
-                    attach_input(thread, active, False)
+        if get_foreground() != handle:
+            click_caption(handle, cancelled)
         for _ in range(5):
             if get_foreground() == handle or cancelled():
                 break
