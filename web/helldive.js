@@ -68,7 +68,7 @@ function engaged() {
 
 function availability() {
   send({ type: "availability", microphone: hands.checked, screen: screenWanted,
-    speak: speaker.checked, language: $("speech-language").value });
+    speak: speaker.checked, language: $("speech-language").value, device: $("mic-device").value });
 }
 
 function setMic(active) {
@@ -191,10 +191,25 @@ function onEvent(event) {
       break;
     case "microphone":
       setMic(event.active);
+      $("mic-level").value = 0;
+      $("mic-status").textContent = event.error || event.device || "";
+      $("mic-status").hidden = !event.error && !event.device;
       if (event.error) {
         hands.checked = false;
         addMessage(`Microphone unavailable. ${event.error}`, "error");
       }
+      break;
+    case "microphone_level":
+      $("mic-level").value = Math.max(0, 60 + 20 * Math.log10(Math.max(1, event.rms) / 32768));
+      break;
+    case "microphone_transcription":
+      $("mic-status").textContent = event.error || "Transcription unavailable";
+      $("mic-status").hidden = false;
+      break;
+    case "voice_idle":
+      speaking = false;
+      setMic(micActive);
+      if (mode === "activity" && !busy && !acting) setMode("idle");
       break;
     case "voice_addressed":
       stopPlayback();
@@ -358,15 +373,18 @@ async function status() {
 async function loadSources() {
   try {
     const response = await fetch("/api/sources");
-    const { screens, windows } = await response.json();
+    const { screens, windows, microphones = [] } = await response.json();
     const previousScreen = $("screens").value;
     const previousTarget = $("target").value;
+    const previousDevice = $("mic-device").value;
     $("screens").replaceChildren(...screens.map((screen) => new Option(screen.label, screen.id)));
     if (screens.some((screen) => screen.id === previousScreen)) $("screens").value = previousScreen;
     if (!screens.length) $("screens").add(new Option("No monitors detected", ""));
     $("target").replaceChildren(new Option("Choose window", ""), ...windows.map((w) => new Option(w.title, w.id)));
     if (windows.some((w) => w.id === previousTarget)) $("target").value = previousTarget;
     else if (previousTarget) send({ type: "target", id: null });
+    $("mic-device").replaceChildren(new Option("Windows default", ""), ...microphones.map((name) => new Option(name, name)));
+    if (microphones.includes(previousDevice)) $("mic-device").value = previousDevice;
   } catch {
     addMessage("Unable to read the desktop sources.", "error");
   }
@@ -481,6 +499,7 @@ $("mic").addEventListener("click", () => {
   availability();
 });
 hands.addEventListener("change", availability);
+$("mic-device").addEventListener("change", availability);
 $("speech-language").addEventListener("change", availability);
 speaker.addEventListener("change", async () => {
   if (speaker.checked) {

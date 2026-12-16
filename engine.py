@@ -20,13 +20,14 @@ DEFAULT_ENGINE = ROOT.parent / "engines/llama.cpp-src/build-cuda/bin/llama-serve
 MODEL_DIR = ROOT.parent / "models/LiquidAI/LFM3-Omni-2B-GGUF"
 BF16 = MODEL_DIR / "LFM3-Omni-2B-BF16.gguf"
 Q8 = RUNTIME / "LFM3-Omni-2B-Q8_0.gguf"
+Q5 = RUNTIME / "LFM3-Omni-2B-Q5_K_M.gguf"
 PROJECTOR = MODEL_DIR / "mmproj-LFM3-Omni-2B-F16.gguf"
 
 
 class Engine:
     def __init__(self):
         self.exe = Path(os.environ.get("HELLDIVE_ENGINE", DEFAULT_ENGINE))
-        default_model = Q8 if Q8.is_file() else BF16
+        default_model = next((path for path in (Q5, Q8) if path.is_file()), BF16)
         self.model = Path(os.environ.get("HELLDIVE_MODEL", default_model))
         self.projector = Path(os.environ.get("HELLDIVE_PROJECTOR", PROJECTOR))
         self.error = ""
@@ -52,15 +53,19 @@ class Engine:
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=aiohttp.ClientTimeout(total=100, sock_connect=2, sock_read=45),
             )
+            worker_env = os.environ.copy()
+            # The CUDA backend disables graphs when the variable exists, even at "0".
+            worker_env.pop("GGML_CUDA_DISABLE_GRAPHS", None)
+            worker_env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "128")
             with (RUNTIME / "engine.log").open("wb") as log:
                 self.process = await asyncio.create_subprocess_exec(
                     str(self.exe), "--model", str(self.model), "--mmproj", str(self.projector),
                     "--host", "127.0.0.1", "--port", str(port), "--alias", self.alias, "--api-key", token,
-                    "--ctx-size", "24576", "--parallel", "3", "--n-gpu-layers", "99",
-                    "--flash-attn", "on", "--reasoning", "off", "--no-reasoning-preserve",
+                    "--ctx-size", "24576", "--parallel", "3", "--n-gpu-layers", "99", "--ubatch-size", "1024",
+                    "--flash-attn", "auto", "--reasoning", "off", "--no-reasoning-preserve",
                     "--temp", "0", "--top-k", "1", "--top-p", "1", "--min-p", "0", "--repeat-penalty", "1",
                     "--no-webui", "--no-slots", "--log-verbosity", "2",
-                    stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW,
+                    env=worker_env, stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             for _ in range(120):
                 if self.process.returncode is not None:
@@ -75,12 +80,12 @@ class Engine:
             else:
                 raise RuntimeError("CUDA worker startup timed out. See .runtime/engine.log.")
             image = BytesIO()
-            Image.new("RGB", (512, 288), "#62666a").save(image, "JPEG")
+            Image.new("RGB", (1440, 810), "#62666a").save(image, "JPEG")
             warm = [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64encode(image.getvalue()).decode()}},
-                {"type": "text", "text": "Name one color."},
+                {"type": "text", "text": "List ten common colors in one line."},
             ]}]
-            async with aclosing(self.completion(warm, limit=1)) as completion:
+            async with aclosing(self.completion(warm, limit=12)) as completion:
                 async for _ in completion:
                     pass
             self.ready = True
@@ -96,10 +101,12 @@ class Engine:
 
     def state(self):
         dead = self.process is not None and self.process.returncode is not None
+        weights = next((name for name in ("Q5_K_M", "Q8_0", "BF16") if self.model.stem.endswith(name)),
+                       self.model.stem)
         return {
             "ready": self.ready and not dead,
             "error": self.error or ("CUDA worker exited. See .runtime/engine.log." if dead else ""),
-            "weights": "Q8_0" if self.model.name.endswith("Q8_0.gguf") else "BF16" if self.model == BF16 else self.model.stem,
+            "weights": weights,
         }
 
     async def completion(self, messages, tools=None, limit=200, grammar=None, serialize=True):
@@ -145,14 +152,14 @@ class Engine:
         return await self.client.ws_connect(self.url + "/v1/realtime?intent=transcription",
                                             heartbeat=15, max_msg_size=400_000)
 
-    async def preview_transcript(self, wav, language):
+    async def preview_transcript(self, wav, language, timeout=2.5):
         body = aiohttp.FormData()
         body.add_field("file", wav, filename="speech.wav", content_type="audio/wav")
         body.add_field("model", self.alias)
         body.add_field("temperature", "0")
         if language:
             body.add_field("language", language)
-        async with asyncio.timeout(2.5):
+        async with asyncio.timeout(timeout):
             async with self.client.post(self.url + "/v1/audio/transcriptions", data=body) as response:
                 if response.status != 200:
                     raise RuntimeError(f"Live transcription failed ({response.status}).")

@@ -93,7 +93,8 @@ def could_be_directed(text, active=False):
         return True
     if len(cleaned.split()) < 2:
         return False
-    return bool(REQUEST.match(cleaned) or
+    direct = re.sub(r"^(?:(?:um|uh|okay|ok|hey|so|alright)[,\s]+)+", "", cleaned, flags=re.I)
+    return bool(REQUEST.match(direct) or
                 re.match(r"^(?:hey|ok(?:ay)?|hi)[,\s]+\w+[,!:]", cleaned, re.I) or
                 re.match(r"^[^,\s]+,\s+\w", cleaned))
 

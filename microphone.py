@@ -4,9 +4,34 @@ import asyncio
 from contextlib import asynccontextmanager
 from threading import Event
 
+import numpy as np
+
+
+def input_devices():
+    import sounddevice as sd
+
+    devices = sd.query_devices()
+    endpoints = sd.query_hostapis()
+    names = {}
+    for api in sorted(endpoints, key=lambda item: "WASAPI" not in item["name"]):
+        if "WDM-KS" in api["name"]:
+            continue
+        for index in api["devices"]:
+            info = devices[index]
+            if info["max_input_channels"]:
+                names.setdefault(info["name"], (index, info))
+    return names
+
+
+def amplify(packet, gain):
+    if gain <= 1:
+        return packet
+    pcm = np.frombuffer(packet, dtype="<i2")
+    return (pcm * gain).clip(-32768, 32767).astype("<i2").tobytes()
+
 
 @asynccontextmanager
-async def input_packets():
+async def input_packets(device_name=""):
     import sounddevice as sd
 
     loop = asyncio.get_running_loop()
@@ -20,9 +45,9 @@ async def input_packets():
                 packets.get_nowait()
             packets.put_nowait(packet)
 
-    def started(rate):
+    def started(source):
         if not ready.done():
-            ready.set_result(rate)
+            ready.set_result(source)
 
     def capture():
         announced = False
@@ -30,36 +55,44 @@ async def input_packets():
             endpoints = sd.query_hostapis()
             wasapi = next((api["default_input_device"] for api in endpoints
                            if "WASAPI" in api["name"] and api["default_input_device"] >= 0), None)
-            for device in dict.fromkeys((wasapi, sd.default.device[0])):
+            selection = input_devices().get(device_name) if device_name else None
+            if device_name and selection is None:
+                raise RuntimeError(f"{device_name} is unavailable. Select another microphone in Settings.")
+            candidates = (selection[0],) if selection else (wasapi, sd.default.device[0])
+            error = None
+            for device in dict.fromkeys(candidates):
                 try:
-                    rate = round(sd.query_devices(device, "input")["default_samplerate"])
+                    info = sd.query_devices(device, "input")
+                    rate = round(info["default_samplerate"])
                     block = round(rate * .08)
                     with sd.RawInputStream(device=device, samplerate=rate, channels=1, dtype="int16") as stream:
                         chunk, _ = stream.read(block)
-                        loop.call_soon_threadsafe(started, rate)
+                        loop.call_soon_threadsafe(started, (info["name"], rate))
                         announced = True
                         while not closed.is_set():
                             loop.call_soon_threadsafe(enqueue, bytes(chunk))
                             chunk, _ = stream.read(block)
                     return
-                except (sd.PortAudioError, ValueError):
+                except (sd.PortAudioError, ValueError) as failure:
+                    error = failure
                     if announced:
                         raise
-            raise RuntimeError("The default Windows input device could not start.")
+            raise RuntimeError(f"Windows could not start the microphone. {error}")
+        except sd.PortAudioError as error:
+            raise RuntimeError(f"Windows microphone error. {error}") from error
         finally:
             loop.call_soon_threadsafe(started, None)
 
     worker = asyncio.create_task(asyncio.to_thread(capture))
     try:
-        rate = await ready
-        if rate is None:
+        source = await ready
+        if source is None:
             await worker
             raise RuntimeError("The Windows input stream stopped.")
+        name, rate = source
 
         async def frames():
             if rate != 16000:
-                import numpy as np
-
                 block = round(rate * .08)
                 positions = np.arange(1280) * (rate / 16000)
                 source = np.arange(block)
@@ -80,7 +113,7 @@ async def input_packets():
                     resampled = np.interp(positions, source, data)
                 yield resampled.astype("<i2").tobytes()
 
-        yield frames()
+        yield name, frames()
     finally:
         closed.set()
         await asyncio.gather(worker, return_exceptions=True)

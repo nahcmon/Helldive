@@ -7,6 +7,7 @@ class LiveIntentTests(unittest.TestCase):
     def test_natural_commands_can_reach_the_address_classifier(self):
         self.assertTrue(could_be_directed("Open Calculator, please."))
         self.assertTrue(could_be_directed("Could you refresh this tab?"))
+        self.assertTrue(could_be_directed("Hey, could you refresh this tab?"))
         self.assertTrue(could_be_directed("Wait.", active=True))
         self.assertFalse(could_be_directed("Wait."))
         self.assertFalse(could_be_directed("She told me to open Calculator."))

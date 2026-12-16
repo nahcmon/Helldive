@@ -131,11 +131,19 @@ def windows():
 
 def capture(monitor, max_width=1440):
     frame = ImageGrab.grab(bbox=monitor.bounds, all_screens=True).convert("RGB")
+    return encode_frame(frame, max_width)
+
+
+def encode_frame(frame, max_width):
     frame.thumbnail((max_width, 1000), Image.Resampling.BILINEAR)
     buf = BytesIO()
     frame.save(buf, format="JPEG", quality=78)
     return buf.getvalue()
 
+
+def scene_preview(data):
+    with Image.open(BytesIO(data)) as frame:
+        return encode_frame(frame, 864)
 
 def frame_changed(previous, current):
     if not previous:

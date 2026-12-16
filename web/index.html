@@ -50,6 +50,9 @@
         <div class="field"><label for="target">Control window</label><select id="target"><option value="">Choose window</option></select>
           <button id="refresh" class="icon-button" title="Refresh windows" aria-label="Refresh windows"><svg class="icon"><use href="#refresh-icon"/></svg></button>
         </div>
+        <div class="field"><label for="mic-device">Microphone</label><select id="mic-device"><option value="">Windows default</option></select></div>
+        <div class="field"><label for="mic-level">Input level</label><meter id="mic-level" min="0" max="60" value="0"></meter></div>
+        <p id="mic-status" class="engine-info" role="status" hidden></p>
         <div class="field"><label for="speech-language">Speech language</label><select id="speech-language">
           <option value="en">English</option><option value="de">Deutsch</option><option value="">Detect automatically</option>
         </select></div>

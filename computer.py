@@ -51,7 +51,7 @@ def pattern(element, kind):
 
 def find_window(hint, current=None):
     windows = desktop.windows()
-    needle = normalized(hint)
+    needle = normalized(hint.lower().removesuffix(".exe"))
     if not needle and current and current in windows:
         return current
     if needle:
@@ -96,7 +96,7 @@ def tab_names():
             for tab in tabs:
                 title = str(tab.Current.Name).strip()
                 if title and title not in titles:
-                    titles.append(title[:105])
+                    titles.append(title[:180])
     return titles[:20]
 
 
@@ -104,15 +104,22 @@ def select_tab(hint, current, cancelled, refresh=False):
     windows = [window for window in desktop.windows() if window["app"] in BROWSERS]
     if current and current["app"] in BROWSERS:
         windows.sort(key=lambda window: window["id"] != current["id"])
+    needle = normalized(hint)
+    browser = hint.lower().removesuffix(".exe") + ".exe"
+    if browser in BROWSERS:
+        windows = [window for window in windows if window["app"] == browser]
+        needle = ""
     if not windows:
-        raise ValueError("No browser is open.")
-    if not hint:
+        raise ValueError("No matching browser is open.")
+    if not needle or re.fullmatch(
+        r"(?:(?:the )?(?:current|active|selected)|this)(?: (?:browser|chrome|edge|firefox|brave))? (?:tab|page)",
+        needle,
+    ):
         window = windows[0]
         if not refresh:
             desktop.activate(desktop.checked_target(window), cancelled)
             return window, window["title"]
         return window, _reload(window, None, cancelled)
-    needle = normalized(hint)
     terms = [word for word in needle.split() if len(word) > 2]
     matches = []
     for window in windows:

@@ -22,8 +22,8 @@ from click_site import run_click_site
 import computer
 import desktop
 from engine import Engine, ROOT, RUNTIME, gpu_memory
-from microphone import input_packets
-from realtime import CLICK, MARK, VoiceTurn, could_be_directed, voice_action, voice_correction
+from microphone import amplify, input_devices, input_packets
+from realtime import CLICK, MARK, VoiceTurn, could_be_directed, voice_action, voice_correction, wav_bytes
 
 WEB = ROOT / "web"
 SYSTEM = (
@@ -40,7 +40,7 @@ POINT = {"type": "integer", "minimum": 0, "maximum": 1000}
 SPECS = {
     "open_app": ("Open a built-in Windows application", {"app": {"type": "string", "enum": list(desktop.APPS)}}),
     "refresh_tab": ("Refresh an already open browser tab. Use its visible title or a short distinctive part of it; use an empty hint for the current tab.", {
-        "hint": {"type": "string", "maxLength": 120, "allowEmpty": True},
+        "hint": {"type": "string", "maxLength": 1024, "allowEmpty": True},
     }),
     "open_website": ("Open a public HTTP or HTTPS address from the user or web_search in a new browser tab", {
         "url": {"type": "string", "maxLength": 1000},
@@ -49,10 +49,10 @@ SPECS = {
         "query": {"type": "string", "maxLength": 180},
     }),
     "select_window": ("Focus an existing desktop window by program name or distinctive title", {
-        "hint": {"type": "string", "maxLength": 120},
+        "hint": {"type": "string", "minLength": 1, "maxLength": 1024},
     }),
     "select_browser_tab": ("Select an already open browser tab by visible title or a distinctive phrase", {
-        "hint": {"type": "string", "maxLength": 120},
+        "hint": {"type": "string", "minLength": 1, "maxLength": 1024},
     }),
     "inspect_window": ("Read live visible accessibility labels, headings, links, and text from the current window. An empty query reads the visible area.", {
         "query": {"type": "string", "maxLength": 120, "allowEmpty": True},
@@ -99,6 +99,15 @@ REQUESTED_STEPS = re.compile(r"\b(\d{1,2}|" + "|".join(STEP_NUMBERS) + r")\s+(?:
 CLICK_TEST_REQUEST = re.compile(
     r"\b(?:click(?:ing)?[ -](?:speed|rate|test)|clicks per (?:second|minute)|how fast\b.{0,60}\bclick)\b", re.I
 )
+SINGLE_REFRESH = re.compile(
+    r"^\s*(?:(?:please|(?:can|could|would) you)\s+)*(?:refresh|reload)\s+.+$", re.I,
+)
+
+
+def only_refresh(prompt):
+    return bool(SINGLE_REFRESH.fullmatch(prompt) and not re.search(
+        r"\b(?:and|then|after|before|while|if|unless)\b|[;\n]", prompt, re.I
+    ))
 
 
 def tools_for(screen, target, request=""):
@@ -124,7 +133,7 @@ def tools_for(screen, target, request=""):
             "parameters": {
                 "type": "object", "properties": {key: {k: v for k, v in spec.items() if k != "allowEmpty"}
                                                       for key, spec in SPECS[name][1].items()},
-                "required": list(SPECS[name][1]), "additionalProperties": False,
+                "required": [] if name == "refresh_tab" else list(SPECS[name][1]), "additionalProperties": False,
             },
         },
     } for name in allowed]
@@ -133,10 +142,16 @@ def tools_for(screen, target, request=""):
 def action_args(name, raw):
     params = SPECS[name][1]
     args = json.loads(raw)
+    if name == "refresh_tab" and isinstance(args, dict) and args.get("hint") is None:
+        args["hint"] = ""
     if not isinstance(args, dict) or set(args) != set(params):
         raise ValueError("The model proposed an incomplete action.")
     for key, spec in params.items():
         value = args[key]
+        if key == "hint" and isinstance(value, str):
+            # Window titles can include formatting characters, line breaks and directional marks.
+            value = " ".join("".join(c for c in value if c.isprintable() or c.isspace()).split())
+            args[key] = value
         if spec["type"] == "integer":
             valid = type(value) is int and spec["minimum"] <= value <= spec["maximum"]
         else:
@@ -144,6 +159,8 @@ def action_args(name, raw):
             valid = valid and (value in spec["enum"] if "enum" in spec else
                                (0 if spec.get("allowEmpty") else 1) <= len(value) <= spec["maxLength"])
         if not valid:
+            if key == "hint":
+                raise ValueError("Give me the title of the window or browser tab you want to use.")
             raise ValueError(f"The model proposed an invalid {key}.")
     return args
 
@@ -192,6 +209,7 @@ class Session:
         self.online_task = False
         self.voice_finish_task = None
         self.mic_task = None
+        self.mic_device = ""
         self.speech_language = "en"
         self.voice_speak = False
         self.browser_titles = []
@@ -313,47 +331,61 @@ class Session:
         await self.send("microphone", active=False)
 
     async def microphone(self):
-        lead = deque(maxlen=4)
+        lead = deque(maxlen=8)
+        recent_voice = deque(maxlen=4)
         owned = None
-        high = quiet = count = 0
-        noise = 90.0
+        quiet = count = 0
+        noise = 28.0
+        gain = 1.0
+        next_level = 0.0
         try:
-            async with input_packets() as packets:
-                await self.send("microphone", active=True)
+            async with input_packets(self.mic_device) as (device, packets):
+                await self.send("microphone", active=True, device=device)
                 async for packet in packets:
                     voice = self.voice
                     if owned is not None and voice is not owned:
                         owned = None
-                        high = quiet = count = 0
+                        quiet = count = 0
                         lead.clear()
+                        recent_voice.clear()
                     if voice is not None and voice is not owned:
                         continue
                     samples = memoryview(packet).cast("h")
                     rms = (sum(sample * sample for sample in samples) / max(1, len(samples))) ** .5
+                    now = perf_counter()
+                    if now >= next_level:
+                        next_level = now + .25
+                        await self.send("microphone_level", rms=round(rms))
                     if owned is None:
                         lead.append(packet)
-                        threshold = max(270, noise * 3)
-                        high = high + 1 if rms >= threshold else 0
+                        threshold = max(65, noise * 2.4)
+                        recent_voice.append(rms >= threshold)
                         if rms < threshold:
                             noise = .95 * noise + .05 * rms
-                        if (high >= 2 and self.engine.state()["ready"] and
+                        if (sum(recent_voice) >= 2 and self.engine.state()["ready"] and
                                 (not self.voice_finish_task or self.voice_finish_task.done())):
                             owned = await self.start_voice(self.voice_speak, self.speech_language, manual=False)
+                            gain = min(10, max(1, 1200 / rms))
                             for clip in lead:
-                                owned.feed(clip)
+                                owned.feed(amplify(clip, gain))
                             count = len(lead)
                             lead.clear()
                     else:
-                        owned.feed(packet)
+                        owned.feed(amplify(packet, gain))
                         count += 1
-                        quiet = quiet + 1 if rms < max(190, noise * 1.8) else 0
-                        if quiet >= 7 or count >= 215:
+                        quiet = quiet + 1 if rms < max(35, noise * 1.5) else 0
+                        silence = 9 if gain > 3 else 7
+                        if quiet >= silence or count >= 215:
                             await self.end_voice()
                             owned = None
-                            high = quiet = count = 0
+                            quiet = count = 0
                             lead.clear()
+                            recent_voice.clear()
         except (ImportError, OSError, RuntimeError) as error:
             await self.send("microphone", active=False, error=str(error))
+        finally:
+            if owned and self.voice is owned:
+                await self.cancel_voice()
 
     async def stop_scene(self):
         if self.scene_task:
@@ -370,8 +402,9 @@ class Session:
                     begin = perf_counter()
                     previous = frame
                     content = ""
+                    compact = await asyncio.to_thread(desktop.scene_preview, frame)
                     parts = [
-                        {"type": "image_url", "image_url": {"url": uri(frame)}},
+                        {"type": "image_url", "image_url": {"url": uri(compact)}},
                         {"type": "text", "text": "In one short sentence, identify the visible app and main on-screen controls."},
                     ]
                     async with aclosing(self.engine.completion([{"role": "user", "content": parts}], limit=40)) as response:
@@ -593,7 +626,7 @@ class Session:
         transcript = ""
         fallback = ""
         try:
-            transcript = await asyncio.wait_for(asyncio.shield(voice.task), 8)
+            transcript = await asyncio.wait_for(asyncio.shield(voice.task), 2.5)
         except (TimeoutError, RuntimeError, ValueError, ClientError):
             fallback = voice.fallback_wav()
         except asyncio.CancelledError:
@@ -604,6 +637,14 @@ class Session:
             await voice.close()
             if voice.addressed:
                 await self.stop_scene()
+        if not transcript and not voice.manual:
+            try:
+                transcript = await self.engine.preview_transcript(wav_bytes(voice.pcm), voice.language, timeout=5)
+            except (ClientError, TimeoutError, RuntimeError, ValueError, KeyError) as error:
+                await self.send("microphone_transcription", error=str(error))
+            fallback = ""
+            if not transcript and voice.addressed:
+                await self.send("voice_idle")
         if not voice.manual:
             request = await self.address_voice(voice, transcript, final=True) if transcript else None
             if request is None:
@@ -665,6 +706,10 @@ class Session:
             self.voice_speak = data.get("speak") is True
             language = data.get("language", "en")
             self.speech_language = language if language in ("en", "de", "") else "en"
+            device = data.get("device", self.mic_device)
+            if isinstance(device, str) and len(device) <= 256 and device != self.mic_device:
+                await self.stop_microphone()
+                self.mic_device = device
             if data.get("screen") is True and not self.monitor:
                 display = next(iter(desktop.monitors()), None)
                 if display:
@@ -836,6 +881,8 @@ class Session:
             return
         if not proposal.prompt or proposal.name in FINAL_ACTIONS:
             return
+        if proposal.name == "refresh_tab" and only_refresh(proposal.prompt) and not result.startswith("Failed:"):
+            return
         if proposal.name not in READ_ACTIONS:
             await asyncio.sleep(.18)
         await self.turn(proposal.prompt, "", completed=completed)
@@ -893,29 +940,35 @@ class Session:
         try:
             monitor = self.monitor
             target = self.current_target()
+            request = prompt or "Respond to the user's spoken request in the attached audio."
+            tab_request = re.search(r"\b(?:tab|chrome|browser|edge|firefox|page)\b", request, re.I)
+            text_refresh = (not completed and only_refresh(prompt) and
+                            (tab_request or target and target["app"] in computer.BROWSERS))
             frame = self.latest
-            if monitor and (frame is None or perf_counter() - self.latest_at > .55):
+            if monitor and not text_refresh and (frame is None or perf_counter() - self.latest_at > .55):
                 frame = await asyncio.to_thread(desktop.capture, monitor)
             parts = []
-            if frame:
+            if frame and not text_refresh:
                 parts.append({"type": "image_url", "image_url": {"url": uri(frame)}})
             if audio:
                 parts.append({"type": "input_audio", "input_audio": {"data": audio, "format": "wav"}})
             selected = f"Selected window: {target['title']!r} ({target['app']})." if target else "No window is selected for input."
             has_screen = "The current screen image is attached." if frame else "Screen sharing is off."
-            if frame and observed:
+            if text_refresh:
+                has_screen = "Use the user's tab title, or an empty hint for the current tab."
+            elif frame and observed:
                 recent = [item for item in observed if perf_counter() - item[0] < 9]
                 if recent:
                     age = round((perf_counter() - recent[-1][0]) * 1000)
                     observed_text = " → ".join(item[1] for item in recent)
                     has_screen += f" Earlier observations (may be stale): {observed_text[:420]}."
                     await self.send("scene", age=age, count=len(recent))
-            request = prompt or "Respond to the user's spoken request in the attached audio."
-            if not completed and re.search(r"\b(?:tab|chrome|browser|edge|firefox|refresh|reload)\b", request, re.I):
+            retry_tab = completed and completed[-1][0] == "refresh_tab" and completed[-1][2].startswith("Failed:")
+            if not text_refresh and (retry_tab or not completed and tab_request):
                 self.browser_titles = []
                 with suppress(Exception):
                     self.browser_titles = await asyncio.wait_for(asyncio.to_thread(computer.tab_names), .45)
-            if self.browser_titles:
+            if self.browser_titles and not text_refresh:
                 has_screen += " Open browser tabs: " + " | ".join(self.browser_titles[:10]) + "."
             recent_goals = [item["content"] for item in self.history if item["role"] == "user"][-2:]
             if not completed and recent_goals:
@@ -937,6 +990,8 @@ class Session:
             parts.append({"type": "text", "text": f"{selected} {has_screen}\n\nUser request: {request}"})
             messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": parts}]
             enabled = tools_for(frame is not None, target, prompt)
+            if text_refresh:
+                enabled = [tool for tool in enabled if tool["function"]["name"] == "refresh_tab"]
             step_limit = REQUESTED_STEPS.search(prompt) if target and frame and ARROW_REQUEST.search(prompt) else None
             navigation = {"open_app", "open_website", "select_window", "select_browser_tab"}
             needs_navigation = re.search(r"\b(?:open|launch|select|switch|visit|browse|go to)\b", prompt, re.I) and not any(
@@ -1144,7 +1199,10 @@ async def sources(_request):
     for index, display in enumerate(desktop.monitors().values(), 1):
         l, t, r, b = display.bounds
         displays.append({"id": display.id, "label": f"Screen {index} ({r - l} × {b - t})"})
-    return web.json_response({"screens": displays, "windows": desktop.windows()})
+    microphones = []
+    with suppress(ImportError, RuntimeError, OSError, ValueError):
+        microphones = sorted(await asyncio.to_thread(input_devices))
+    return web.json_response({"screens": displays, "windows": desktop.windows(), "microphones": microphones})
 
 
 async def homepage(_request):

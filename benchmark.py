@@ -14,7 +14,7 @@ import tkinter as tk
 from action_review import assess
 from app import uri
 import desktop
-from engine import BF16, Engine, Q8
+from engine import BF16, Engine, Q5, Q8
 
 
 async def decode(engine):
@@ -28,7 +28,8 @@ async def decode(engine):
             if first is None and (chunk["choices"][0]["delta"].get("content") or ""):
                 first = (perf_counter() - start) * 1000
             timing = chunk.get("timings") or timing
-        results.append({"first_ms": first, "tok_s": timing["predicted_per_second"], "tokens": timing["predicted_n"]})
+        results.append({"first_ms": first, "prefill_ms": timing["prompt_ms"], "prompt_tokens": timing["prompt_n"],
+                        "tok_s": timing["predicted_per_second"], "tokens": timing["predicted_n"]})
     return results[1:]
 
 
@@ -104,7 +105,7 @@ async def clicks(engine, number):
 
 
 async def run(args):
-    os.environ["HELLDIVE_MODEL"] = str({"bf16": BF16, "q8": Q8}[args.weights])
+    os.environ["HELLDIVE_MODEL"] = str({"bf16": BF16, "q5": Q5, "q8": Q8}[args.weights])
     engine = Engine()
     try:
         await engine.start()
@@ -129,7 +130,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", choices=["bf16", "q8"], default="q8")
+    parser.add_argument("--weights", choices=["bf16", "q5", "q8"], default="q8")
     parser.add_argument("--clicks", type=int, default=0, choices=range(3, 601), metavar="3–600")
     parser.add_argument("--output", type=Path)
     asyncio.run(run(parser.parse_args()))
