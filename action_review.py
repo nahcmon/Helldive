@@ -55,7 +55,7 @@ def assess(name, request, control_hint="", opted_in=False):
     score = sum(WEIGHTS[word] for word in matched)
     # A recognized consequential control overrides benign words elsewhere in the request.
     consequential = any(WEIGHTS.get(word, 0) > .27 for word in context_terms)
-    declined = name == "open_app" or consequential or score > .2
+    declined = consequential or score > .2
     automatic = opted_in and not declined
     reason = "Review required" if declined or not opted_in else "Local action approved"
     return Decision(automatic, reason, (perf_counter() - begin) * 1000)

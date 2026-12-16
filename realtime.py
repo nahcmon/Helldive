@@ -10,58 +10,14 @@ import wave
 from aiohttp import ClientError
 
 PACKET_BYTES = 2560  # 80 ms of PCM16 at 16 kHz
-OPEN = re.compile(
-    r"^\s*(?:(?:can|could|would) you\s+)?(?:please\s+)?"
-    r"(?:open(?: up)?|launch|start)\s+(?:the\s+)?"
-    r"(?P<app>notepad|calculator|paint)\b(?=\s*(?:\.(?=\s|$)|[,!?;—-]|$|(?:and|then|so|to|for me)\b))", re.I
-)
-SCROLL = re.compile(
-    r"^\s*(?:please\s+)?scroll\s+(?P<direction>up|down)\b"
-    r"(?=\s*(?:[.,!?;—-]|$|(?:and|then|so|to|a little)\b))", re.I
-)
 MARK = re.compile(r"^\s*(?:please\s+)?(?:point (?:at|to)|highlight|show me where(?: to click)?)\s+\w", re.I)
 CLICK = re.compile(r"^\s*(?:please\s+)?(?:click|tap|press)\s+(?:on\s+)?\w", re.I)
-REQUEST = re.compile(
-    r"^(?:please\b|(?:can|could|would|will) you\b|(?:i want|i need|i'd like) you to\b|"
-    r"what\b|where\b|how\b|who\b|which\b|"
-    r"open\b|launch\b|start\b|stop\b|wait\b|cancel\b|go\b|visit\b|refresh\b|reload\b|"
-    r"search\b|find\b|browse\b|play\b|show\b|share\b|tell\b|describe\b|highlight\b|point\b|"
-    r"scroll\b|click\b|tap\b|press\b|type\b|write\b|move\b|drag\b|switch\b|select\b|"
-    r"use\b|apply\b|dismiss\b|read\b|answer\b|check\b|close\b|save\b|copy\b|paste\b|"
-    r"compare\b|summari[sz]e\b|take\b|make\b|turn\b|mute\b|unmute\b|look\b|continue\b|"
-    r"annotate\b|draw\b|sketch\b|put\b|edit\b|erase\b|remove\b|delete\b|resize\b|recolor\b|clear\b|"
-    r"bitte\b|kannst du\b|öffne\b|starte\b|stopp\b|warte\b|suche\b|zeig\b|spiele\b|"
-    r"aktualisiere\b|scroll(?:e)?\b|klick\b|drück\b|schreib\b|lies\b)", re.I
-)
-GERMAN_OPEN = re.compile(
-    r"^\s*(?:bitte\s+)?(?:öffne|starte)\s+(?:(?:den|das|die)\s+)?"
-    r"(?P<app>texteditor|editor|notepad|taschenrechner|rechner|paint)\b"
-    r"(?=\s*(?:\.(?=\s|$)|[,!?;—-]|$|(?:und|dann|damit)\b))", re.I
-)
-GERMAN_SCROLL = re.compile(r"^\s*(?:bitte\s+)?scroll(?:e)?\s+nach\s+(?P<direction>oben|unten)\b", re.I)
 CORRECTION = re.compile(
     r"(?:^|[.,;!?…—]|\b(?:and then|then|but)\b)\s*(?:no[,.]?\s+)?"
     r"(?P<cue>stop listening|nicht mehr zuhören|cancel(?: that)?|never mind|hold on|actually|wait\b(?!\s+for)|"
     r"stop (?:now|that)|stop(?=\s*[.!?,;]|$)|no\s*,|stopp|warte\b(?!\s+auf)|abbrechen|doch nicht|nein\s*,)"
     r"(?=\W|$)", re.I
 )
-
-
-def voice_action(text):
-    if match := OPEN.match(text):
-        return "open_app", match["app"].lower(), match.end()
-    if match := SCROLL.match(text):
-        return "scroll", match["direction"].lower(), match.end()
-    if match := GERMAN_OPEN.match(text):
-        app = match["app"].lower()
-        if app in {"taschenrechner", "rechner"}:
-            app = "calculator"
-        elif app in {"editor", "texteditor"}:
-            app = "notepad"
-        return "open_app", app, match.end()
-    if match := GERMAN_SCROLL.match(text):
-        return "scroll", "up" if match["direction"].lower() == "oben" else "down", match.end()
-    return None
 
 
 def voice_correction(text):
@@ -86,22 +42,14 @@ def wav_bytes(pcm):
     return sample.getvalue()
 
 
-def could_be_directed(text, active=False):
+def could_be_directed(text):
     cleaned = text.strip(" .!?—")
-    if not cleaned or cleaned.startswith(('"', '“', "'")):
-        return False
-    if active and voice_correction(cleaned):
-        return True
-    if len(cleaned.split()) < 2:
-        return False
-    direct = re.sub(r"^(?:(?:um|uh|okay|ok|hey|so|alright)[,\s]+)+", "", cleaned, flags=re.I)
-    return bool(REQUEST.match(direct) or
-                re.match(r"^(?:hey|ok(?:ay)?|hi)[,\s]+\w+[,!:]", cleaned, re.I) or
-                re.match(r"^[^,\s]+,\s+\w", cleaned))
+    return bool(cleaned and not cleaned.startswith(('"', '“', "'"))
+                and any(character.isalpha() for character in cleaned))
 
 
 class VoiceTurn:
-    def __init__(self, engine, on_partial, on_preview, language="en"):
+    def __init__(self, engine, on_partial, on_preview, language=""):
         self.engine = engine
         self.language = language
         self.on_partial = on_partial
@@ -117,7 +65,6 @@ class VoiceTurn:
         self.last_loud = 0
         self.voiced_packets = 0
         self.early = ()
-        self.early_text = ""
         self.corrected = False
         self.addressed = False
         self.address_check = ""
@@ -126,12 +73,14 @@ class VoiceTurn:
         self.preview_task = asyncio.create_task(self._preview(on_preview))
         self.task = asyncio.create_task(self._run())
 
-    def feed(self, chunk):
+    def feed(self, chunk, spoken=None):
         if self.finished_at is not None or len(chunk) != PACKET_BYTES or len(self.pcm) >= 576_000:
             return
         self.pcm.extend(chunk)
         samples = memoryview(chunk).cast("h")
-        if sum(sample * sample for sample in samples) > len(samples) * 280 ** 2:
+        if spoken is None:
+            spoken = sum(sample * sample for sample in samples) > len(samples) * 280 ** 2
+        if spoken:
             self.quiet_packets = 0
             self.last_loud = len(self.pcm) // PACKET_BYTES
             self.voiced_packets += 1

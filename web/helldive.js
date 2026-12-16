@@ -133,8 +133,7 @@ function showAction(event) {
   clearAction();
   const pane = $("approval");
   const title = document.createElement("strong");
-  const names = { open_app: "Open app", type_text: "Type text", click: "Click", key: "Press key", scroll: "Scroll",
-    run_click_test: "Run the five-second click test" };
+  const names = { type_text: "Type text", click: "Click", key: "Press key", scroll: "Scroll" };
   title.textContent = names[event.name] || event.title;
   const details = document.createElement("p");
   const { app, text, key, x, y, lines } = event.args;
@@ -192,15 +191,21 @@ function onEvent(event) {
     case "microphone":
       setMic(event.active);
       $("mic-level").value = 0;
-      $("mic-status").textContent = event.error || event.device || "";
+      $("mic-status").textContent = event.retrying ? `Reconnecting. ${event.error}` : event.error || event.device || "";
       $("mic-status").hidden = !event.error && !event.device;
-      if (event.error) {
+      if (event.error && !event.retrying) {
         hands.checked = false;
         addMessage(`Microphone unavailable. ${event.error}`, "error");
       }
       break;
     case "microphone_level":
-      $("mic-level").value = Math.max(0, 60 + 20 * Math.log10(Math.max(1, event.rms) / 32768));
+      $("mic-level").value = Math.max(0, 75 + 20 * Math.log10(Math.max(1, event.rms) / 32768));
+      break;
+    case "microphone_state":
+      $("mic-status").textContent = event.state === "hearing" ? "Speech detected" :
+        event.state === "transcribing" ? "Transcribing…" :
+        event.ignored ? "Listening · no command detected" : "Listening";
+      $("mic-status").hidden = false;
       break;
     case "microphone_transcription":
       $("mic-status").textContent = event.error || "Transcription unavailable";
@@ -217,10 +222,8 @@ function onEvent(event) {
       ribbon("Listening…");
       break;
     case "target": {
-      const quick = new Set(["notepad.exe", "calculatorapp.exe", "calculator.exe", "mspaint.exe", "paintapp.exe"]);
       $("target").value = event.window?.id || "";
       $("auto").checked = event.auto;
-      $("auto").disabled = !quick.has(event.window?.app);
       break;
     }
     case "voice_partial":

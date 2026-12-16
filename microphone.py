@@ -30,6 +30,27 @@ def amplify(packet, gain):
     return (pcm * gain).clip(-32768, 32767).astype("<i2").tobytes()
 
 
+class SpeechDetector:
+    def __init__(self):
+        from webrtcvad import Vad
+
+        self.vad = Vad(2)
+        self.noise = 28.0
+
+    def sample(self, packet):
+        pcm = np.frombuffer(packet, dtype="<i2").astype("float32")
+        rms = float(np.sqrt(np.mean(pcm * pcm)))
+        # WO Mic and other virtual inputs can deliver good speech at a low PCM level.
+        conditioned = amplify(packet, min(24, 900 / max(rms, 1)))
+        frames = (conditioned[i:i + 640] for i in range(0, len(conditioned), 640))
+        votes = sum(self.vad.is_speech(frame, 16000) for frame in frames)
+        speech = votes >= 2 and rms >= max(18, self.noise * 1.16)
+        loud = rms >= max(68, self.noise * 2.4)
+        if not (speech or loud):
+            self.noise += .06 * (rms - self.noise)
+        return rms, speech or loud
+
+
 @asynccontextmanager
 async def input_packets(device_name=""):
     import sounddevice as sd

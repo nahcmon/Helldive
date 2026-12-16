@@ -14,18 +14,23 @@ class KeyboardInputTests(unittest.TestCase):
         self.assertEqual((down.data.key.scan, down.data.key.flags), (0x4B, 0x09))
         self.assertEqual((up.data.key.scan, up.data.key.flags), (0x4B, 0x0B))
 
-    def test_tab_hints_accept_accessibility_titles(self):
+    def test_generic_window_hints_accept_accessibility_titles(self):
         from app import action_args
 
-        title = "A long tab title " * 12 + "with\u202fspaces\u200e"
-        self.assertEqual(action_args("select_browser_tab", json.dumps({"hint": title})),
-                         {"hint": "A long tab title " * 12 + "with spaces"})
+        title = "A long window title " * 12 + "with spaces‎"
+        self.assertEqual(action_args("select_window", json.dumps({"hint": title})),
+                         {"hint": "A long window title " * 12 + "with spaces"})
 
-    def test_refresh_without_a_title_uses_current_tab(self):
-        from app import action_args
+    def test_normal_input_tools_work_without_an_application_adapter(self):
+        from app import tools_for
 
-        for raw in ('{}', '{"hint":null}', '{"hint":"  "}'):
-            with self.subTest(raw=raw):
-                self.assertEqual(action_args("refresh_tab", raw), {"hint": ""})
-        with self.assertRaises(ValueError):
-            action_args("select_browser_tab", '{"hint":null}')
+        tools = {item["function"]["name"] for item in tools_for(True, None, "Refresh this tab.")}
+        self.assertTrue({"key", "click", "inspect_desktop", "select_window"} <= tools)
+        self.assertFalse({"refresh_tab", "select_browser_tab", "open_app"} & tools)
+
+    def test_auto_language_is_sent_as_an_unspecified_language(self):
+        from app import speech_language
+
+        self.assertEqual(speech_language("auto"), "")
+        self.assertEqual(speech_language(None), "")
+        self.assertEqual(speech_language("DE"), "de")

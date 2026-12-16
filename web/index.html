@@ -51,10 +51,10 @@
           <button id="refresh" class="icon-button" title="Refresh windows" aria-label="Refresh windows"><svg class="icon"><use href="#refresh-icon"/></svg></button>
         </div>
         <div class="field"><label for="mic-device">Microphone</label><select id="mic-device"><option value="">Windows default</option></select></div>
-        <div class="field"><label for="mic-level">Input level</label><meter id="mic-level" min="0" max="60" value="0"></meter></div>
+        <div class="field"><label for="mic-level">Input level</label><meter id="mic-level" min="0" max="75" value="0"></meter></div>
         <p id="mic-status" class="engine-info" role="status" hidden></p>
         <div class="field"><label for="speech-language">Speech language</label><select id="speech-language">
-          <option value="en">English</option><option value="de">Deutsch</option><option value="">Detect automatically</option>
+          <option value="" selected>Detect automatically</option><option value="en">English</option><option value="de">Deutsch</option>
         </select></div>
         <div id="preview" class="preview" hidden>
           <div id="vision" class="vision" hidden><img id="frame" alt="Live preview of the shared desktop"><i id="marker" class="marker" hidden></i></div>
@@ -63,7 +63,7 @@
           <label><input id="hands-free" type="checkbox" checked>Always listen</label>
           <label><input id="speak" type="checkbox">Speak replies</label>
           <label><input id="live-actions" type="checkbox" checked>Act while I speak</label>
-          <label title="Available for Notepad, Calculator, and Paint"><input id="auto" type="checkbox" disabled>Auto in window</label>
+          <label><input id="auto" type="checkbox">Allow early clicks</label>
         </div>
         <dl class="metrics">
           <div><dt>First token</dt><dd id="first">—</dd></div>

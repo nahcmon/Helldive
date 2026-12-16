@@ -6,13 +6,13 @@ A local Windows accessibility assistant that uses LFM3-Omni-2B to see your scree
 
 1. Double-click [start.bat](start.bat). Drag the ember anywhere on the desktop. Helldive remembers where you leave it.
 2. Say **“Could you refresh this Chrome tab?”** or click the ember to type a request. **Ctrl+Shift+Space** also opens the command bar.
-3. Use the mic and screen buttons to control capture. Both start enabled. **… → Settings** lets you select a microphone, check the input level, select a monitor, or pin a window. **Speak replies** starts off.
+3. Use the mic and screen buttons to control capture. Both start enabled. **… → Settings** lets you select a microphone, see when speech is detected, select a monitor, or pin a window. The speech language is detected automatically by default. **Speak replies** starts off.
 4. If an action needs review, choose **Apply** or say **“Apply action.”**
 5. Say **“Wait”** or **“Cancel that”** to interrupt. **“Stop listening,”** the Stop button, and **Ctrl+Alt+Space** also release screen and microphone capture. Run [stop.bat](stop.bat) to shut down Helldive and its GPU worker.
 
 Say **“Write ‘check this’ near the top of the screen”**, **“Draw an arrow pointing at this button”**, or **“Draw a blue circle here.”** Follow up with **“Move the note left,”** **“Change it to ‘done’,”** or **“Erase all annotations.”** The notes and drawings float above your apps and pass mouse input through to them.
 
-Try **Describe my screen**, **Open Notepad**, or **Go to a click speed test website and test how fast you can click.** When approved, the last request runs a five-second round in an isolated Chromium session, makes one model decision per click, and reads the site's final count. This test needs internet access. [Click Speed Test](https://click-speed-test.com/)
+Try **Describe my screen**, **Open Notepad**, or **Refresh this tab**. Helldive observes accessible controls and the shared screen, then uses ordinary Windows mouse and keyboard input.
 
 ## Engine
 
@@ -22,7 +22,7 @@ For a fresh checkout, use Python 3.11+ with Tk and the Microsoft Edge WebView2 R
 
 The worker uses greedy text decoding with temperature 0, top-k 1, top-p 1, min-p 0, and a text repetition penalty of 1. Reasoning and reasoning preservation are disabled. The F16 projector uses its GGUF audio settings, with temperature 0.4 and repetition penalty 1.2. The worker keeps CUDA graph replay enabled on compatible builds, uses 1,024-token prefill microbatches, and lets the backend choose Flash Attention by operator support. [Liquid AI's sampling guidance](https://huggingface.co/LiquidAI/LFM3-Omni-2B#sampling-parameters)
 
-The app and worker listen on loopback. Frames, microphone audio, and conversation state are held in memory for the active session. The app keeps worker startup and runtime diagnostic logs in `.runtime`. The online click test is optional and receives browser clicks without access to the shared screen or microphone.
+The app and worker listen on loopback. Frames, microphone audio, and conversation state are held in memory for the active session. The app keeps worker startup and runtime diagnostic logs in `.runtime`.
 
 ## How it overlaps work
 
